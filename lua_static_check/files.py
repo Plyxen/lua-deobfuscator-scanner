@@ -25,6 +25,8 @@ MAGIC = (
 )
 #: Kinds that deserve a look when they turn up in a folder of scripts.
 ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "LUA BYTECODE", "LUAJIT BYTECODE"}
+#: Kinds that are not read as a script.
+NOT_SCRIPTS = {"zip", "rar", "7z", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
 
 
 def kind(data):

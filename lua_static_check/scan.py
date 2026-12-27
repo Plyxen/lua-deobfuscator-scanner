@@ -38,6 +38,7 @@ RULES = (
 )
 RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in RULES)
 URL = re.compile(r"(?:https?|wss?)://[^\s'\"\\\]\)<>,;`]{3,200}", re.I)
+_PAIR = re.compile(rb"\\(?:z\s*|.)", re.S)
 _BASE64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
 
 
@@ -45,6 +46,7 @@ class Report:
     def __init__(self):
         self.hits = {}        # (level, rule) -> Counter of matched text
         self.urls = []
+        self.text = ""        # everything that could be read, all layers together
         self.protectors = []  # unpack.Result objects
         self.blind = []       # why parts of the script could not be checked
 
@@ -67,10 +69,17 @@ def _decoded_base64(source):
             yield data.decode("latin-1")
 
 
+def _with_escapes(source):
+    """The part of a script that reads differently once escapes like ``\\104`` are undone."""
+    if b"\\z" in source:  # \\z joins lines, so do that before looking at them one by one
+        source = _PAIR.sub(lambda m: b"\\z" if m[0][1:2] == b"z" else m[0], source)
+    return b"\n".join(line for line in source.split(b"\n") if b"\\" in line)
+
+
 def scan(source):
     """Check one script, including whatever ``unpack`` can open inside it."""
     report = Report()
-    layers = [source.decode("utf-8", "replace"), unescape(source).decode("utf-8", "replace")]
+    layers = [source.decode("utf-8", "replace"), unescape(_with_escapes(source)).decode("utf-8", "replace")]
     layers.extend(_decoded_base64(source))
     for result in unpack(source):
         report.protectors.append(result)
@@ -79,7 +88,7 @@ def scan(source):
             report.blind.append(f"{result.protector}: only partly readable")
     if source[:4] == b"\x1bLua" or source[:3] == b"\x1bLJ":
         report.blind.append("compiled Lua: only its text was searched")
-    text = "\n".join(layers)
+    text = report.text = "\n".join(layers)
     for level, name, pattern in RULES:
         counter = collections.Counter(m[0] for m in pattern.finditer(text))
         if counter:

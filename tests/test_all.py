@@ -7,7 +7,7 @@ import time
 import unittest
 import zipfile
 
-from lua_static_check import cli, files, luatext, pe, scan, unpack
+from lua_static_check import cli, files, luatext, pe, report, scan, unpack
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -122,6 +122,11 @@ class Scan(unittest.TestCase):
         hidden = "".join("\\%d" % ord(c) for c in "powershell")
         self.assertIn("starts programs", self.rules(f'f("{hidden}")'.encode()))
 
+    def test_escaped_text_split_over_lines(self):
+        for source in (b'f("power\\z\n   shell")', b'f("\\112ower\\\nshell")', b"local a = 1\nf('\\x70owershell')"):
+            expected = b"\\\n" not in source  # a real line break stays in the text
+            self.assertEqual("starts programs" in self.rules(source), expected, source)
+
     def test_base64_text(self):
         import base64
         hidden = base64.b64encode(b"https://discord.com/api/webhooks/1/abc").decode()
@@ -140,6 +145,39 @@ class Scan(unittest.TestCase):
             pattern.findall(text)
         scan.URL.findall(text)
         self.assertLess(time.perf_counter() - started, 5)
+
+
+class Report(unittest.TestCase):
+    def test_names_the_function(self):
+        texts = ["local function", "return value", "readfile", "URLDownloadToFileA", "string.format and table.concat",
+                 "print the result of the function", "another readable text that fills the data"]
+        result, headings, lines = report.describe("a.lua", samples.moonsec(texts))
+        self.assertEqual(result, "READ IT FIRST")
+        self.assertEqual(headings, ["Goes online", "Files"])
+        self.assertIn("| 0 | Goes online, Files | `URLDownloadToFileA`, `readfile` |", lines)
+
+    def test_says_when_the_lists_are_incomplete(self):
+        result, _, lines = report.describe("a.lua", samples.luraph14())
+        self.assertEqual(result, "Not fully readable")
+        self.assertIn("incomplete", "\n".join(lines))
+
+    def test_file_names_and_downloads(self):
+        self.assertEqual(report.file_names('run("C:\\\\a b\\\\x.exe", "csgo/sound/s.wav") y.z'), ["b\\\\x.exe", "csgo/sound/s.wav"])
+        _, _, lines = report.describe("a.lua", b"get('https://a.example/pack.zip', 'https://b.example/forum')")
+        self.assertIn("**Points straight at a file, so probably a download:** `https://a.example/pack.zip`", lines)
+
+    def test_harmless_script(self):
+        result, headings, lines = report.describe("a.lua", b"local speed = 5\nprint(speed)")
+        self.assertEqual((result, headings), ("Nothing bad found", []))
+        self.assertNotIn("speed", "\n".join(lines))
+
+    def test_script_cannot_add_markdown(self):
+        source = b'x = "https://a.example/`![x](https://b.example/p.png)|" readfile("a`|b.exe")'
+        _, _, lines = report.describe("a`|\n# b.lua", source)
+        text = "\n".join(lines)
+        self.assertNotIn("![x]", text.replace("`https://a.example/'![x]`", ""))
+        self.assertNotIn("\n# b", text)
+        self.assertNotIn("`|", text)
 
 
 class Files(unittest.TestCase):
@@ -211,6 +249,15 @@ class CommandLine(unittest.TestCase):
     def test_show(self):
         _, out, _ = self.run_cli("show", self.folder, r"os\.execute")
         self.assertIn("bad.lua:2", out)
+
+    def test_report_never_overwrites(self):
+        target = os.path.join(self.folder, "report.md")
+        self.assertEqual(self.run_cli("report", self.folder, "-o", target)[0], 0)
+        with open(target, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("| `bad.lua` | READ IT FIRST |", text)
+        self.assertIn("- `fake.lua`: this is a windows program, not a script", text)
+        self.assertEqual(self.run_cli("report", self.folder, "-o", target)[0], 2)
 
     def test_unpack_never_overwrites(self):
         target = os.path.join(self.folder, "out")

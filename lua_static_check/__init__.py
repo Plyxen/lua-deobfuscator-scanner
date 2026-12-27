@@ -1,3 +1,3 @@
 """Static checks for untrusted Lua scripts. Nothing in this package ever runs a sample."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

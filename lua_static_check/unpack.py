@@ -20,7 +20,7 @@ MAX_OUTPUT = 50_000_000
 
 
 class Result:
-    def __init__(self, protector, label, data=b"", texts=(), notes=(), loader=None, complete=False):
+    def __init__(self, protector, label, data=b"", texts=(), notes=(), loader=None, complete=False, functions=()):
         self.protector = protector
         self.label = label
         self.data = data
@@ -29,6 +29,8 @@ class Result:
         self.loader = loader
         #: True only when the whole container was parsed, so ``texts`` is the full list.
         self.complete = complete
+        #: The texts of each function on its own, where the format shows that.
+        self.functions = list(functions)
 
 
 class Bad(Exception):
@@ -60,6 +62,10 @@ _READABLE = bytes([9, 10, 13, *range(32, 127)])
 
 
 # --- shared encodings -------------------------------------------------------
+
+def _flat(groups):
+    return list(dict.fromkeys(text for group in groups for text in group))
+
 
 def hex_rle(body):
     """Hex pairs where e.g. ``4H`` or ``4Q`` means "repeat the next byte 4 times".
@@ -346,6 +352,7 @@ def _moonsec_parse(data, order, tags):
 
 
 def _moonsec_texts(functions):
+    """The texts of each function, with the second key removed."""
     raw = [c for f in functions for c in f]
     hidden = [c for c in raw if len(c) > 1 and c[0] > 127]
 
@@ -356,12 +363,13 @@ def _moonsec_texts(functions):
                 sum(97 <= x <= 122 or x in (32, 95) for c in plain for x in c))
 
     key = max(range(256), key=score) if hidden else 0
-    out = []
-    for c in raw:
+
+    def plain(c):
         if len(c) > 1 and c[0] > 127:
             c = bytes(x + key & 255 for x in c[1:])
-        out.append(c.decode("utf-8", "replace"))
-    return list(dict.fromkeys(out))
+        return c.decode("utf-8", "replace")
+
+    return [[plain(c) for c in f] for f in functions]
 
 
 def moonsec(source):
@@ -398,19 +406,21 @@ def moonsec(source):
                 data = attempt
                 break
         if best and best[0]:
-            results.append(Result("MoonSec V3", f"{len(best[1])} functions", data,
-                                  _moonsec_texts(best[1]), complete=True))
+            groups = _moonsec_texts(best[1])
+            results.append(Result("MoonSec V3", f"{len(groups)} functions", data, _flat(groups),
+                                  complete=True, functions=groups))
         elif len(value) > 5000:
             results.append(Result("MoonSec-like", "alphabet container", data, strings(data),
                                   ["Decoded to readable Lua." if printable(data) else
-                                   "Layout not recognised; showing raw strings only."]))
+                                   "Layout not recognised; showing raw strings only."],
+                                  complete=printable(data)))
     return results
 
 
 # --- PSU --------------------------------------------------------------------
 
 def _psu_parse(data, key):
-    reader, texts = Reader(data), []
+    reader, functions = Reader(data), []
     state = [key]
 
     def read(count):
@@ -432,6 +442,8 @@ def _psu_parse(data, key):
     def function(depth):
         if depth > 50:
             raise Bad
+        texts = []
+        functions.append(texts)
         read(1)
         for _ in range(count()):
             function(depth + 1)
@@ -470,7 +482,7 @@ def _psu_parse(data, key):
     function(0)
     if len(data) - reader.pos >= 16:
         raise Bad
-    return texts
+    return functions
 
 
 def psu(source):
@@ -484,11 +496,11 @@ def psu(source):
             continue
         for key in range(256):
             try:
-                texts = _psu_parse(data, key)
+                groups = _psu_parse(data, key)
             except (Bad, struct.error, RecursionError):
                 continue
-            texts = list(dict.fromkeys(t.decode("utf-8", "replace") for t in texts))
-            results.append(Result("PSU", "PSU| container", data, texts, complete=True))
+            groups = [[t.decode("utf-8", "replace") for t in group] for group in groups]
+            results.append(Result("PSU", "PSU| container", data, _flat(groups), complete=True, functions=groups))
             break
         else:
             results.append(Result("PSU", "PSU| container", data, strings(data),

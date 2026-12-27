@@ -13,6 +13,7 @@ Needs Python 3.9 or newer. Run it from this folder:
 ```
 python -m lua_static_check list   <folder or file>
 python -m lua_static_check scan   <folder or file> [--all]
+python -m lua_static_check report <folder or file> [-o <new file.md>]
 python -m lua_static_check show   <folder or file> "<search pattern>"
 python -m lua_static_check unpack <script> [-o <new folder>]
 python -m lua_static_check pe     <dll or exe>
@@ -22,6 +23,7 @@ python -m lua_static_check pe     <dll or exe>
 |---|---|
 | `list` | Shows each file's real type, such as a program renamed to `.lua` |
 | `scan` | Finds code that starts programs, downloads files, looks for logins, uses webhooks and so on. Looks inside zips, escaped text, base64 and the protectors below. Ends with code 1 if anything is HIGH |
+| `report` | Explains in plain words what each script can do: links, files, clipboard, programs it starts and so on. For MoonSec and PSU it also says in which function. It describes the script and never prints its code |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
 | `unpack` | Opens protected scripts and saves the text and hidden files. It never overwrites files |
 | `pe` | Lists what a DLL or program imports and what that lets it do |

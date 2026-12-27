@@ -1,16 +1,16 @@
-"""Command line: list, scan, show, unpack, pe."""
+"""Command line: list, scan, report, show, unpack, pe."""
 import argparse
 import collections
 import os
 import re
 import sys
 
-from . import __version__, files, scan as scanner
+from . import __version__, files, report, scan as scanner
 from .luatext import safe, unescape
 from .pe import PE, NotPE
 from .unpack import unpack
 
-SKIP = {"zip", "rar", "7z", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
+SKIP = files.NOT_SCRIPTS
 
 
 def cmd_list(args):
@@ -50,20 +50,20 @@ def cmd_scan(args):
         if entry.sha256 in done:
             continue
         done[entry.sha256] = entry.name
-        report = scanner.scan(entry.data)
-        wanted = {k: v for k, v in report.hits.items() if args.all or k[0] != scanner.INFO}
-        urls = report.urls
-        if not (wanted or report.protectors or report.blind or (urls and args.all)):
+        found = scanner.scan(entry.data)
+        wanted = {k: v for k, v in found.hits.items() if args.all or k[0] != scanner.INFO}
+        urls = found.urls
+        if not (wanted or found.protectors or found.blind or (urls and args.all)):
             continue
-        high += report.level == scanner.HIGH
-        unread += bool(report.blind)
-        print(f"\n[{report.level or '-'}] {safe(entry.name)}")
+        high += found.level == scanner.HIGH
+        unread += bool(found.blind)
+        print(f"\n[{found.level or '-'}] {safe(entry.name)}")
         for (level, rule), hits in wanted.items():
             listed = ", ".join(f"{safe(t, 60)} x{n}" for t, n in hits.most_common(6))
             print(f"    {level:<6} {rule}: {listed}")
-        for result in report.protectors:
+        for result in found.protectors:
             print(f"    PACKED {result.protector} ({result.label}), {len(result.texts)} texts found")
-        for reason in dict.fromkeys(report.blind):
+        for reason in dict.fromkeys(found.blind):
             print(f"    BLIND  {reason}")
         for url in urls[:20]:
             print(f"    URL    {safe(url)}")
@@ -101,6 +101,20 @@ def cmd_show(args):
         if len(hits) > args.max:
             print(f"  ... {len(hits) - args.max} more in this file (use --max)")
     print(f"\n{total} places shown")
+    return 0
+
+
+def cmd_report(args):
+    if args.out and os.path.lexists(args.out):
+        print(f"{args.out} already exists, not overwritten", file=sys.stderr)
+        return 2
+    text, count = report.write(args.path)
+    if not args.out:
+        print(text)
+        return 0
+    with open(args.out, "x", encoding="utf-8", errors="replace", newline="\n") as handle:
+        handle.write(text)
+    print(f"{count} scripts described in {args.out}")
     return 0
 
 
@@ -194,6 +208,11 @@ def main(argv=None):
     p.add_argument("--context", type=int, default=3, help="lines before and after (default 3)")
     p.add_argument("--max", type=int, default=20, help="hits per file (default 20)")
     p.set_defaults(run=cmd_show)
+
+    p = commands.add_parser("report", help="explain in plain words what scripts can do")
+    p.add_argument("path")
+    p.add_argument("-o", "--out", help="new Markdown file to save the report in")
+    p.set_defaults(run=cmd_report)
 
     p = commands.add_parser("unpack", help="open protected scripts and hidden files")
     p.add_argument("file")

@@ -49,6 +49,10 @@ def luraph13(programs, add=19):
     return f"local d,k=\"LPH]{hex_rle(bytes(data), 'H')}\",0;while true do k=(a*k+0x13)%256;end".encode()
 
 
+def luraph14():
+    return f"return({quoted('LPH)' + base85(bytes(range(256)) * 4))})".encode()
+
+
 def ironbrew2(texts):
     data = b"\x01\x02" + b"".join(b"\x03" + struct.pack("<I", len(t)) + t.encode() for t in texts)
     return f"return v15(\"LOL!{hex_rle(data, 'Q')}\",getfenv())".encode()
