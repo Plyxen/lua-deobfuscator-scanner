@@ -1,0 +1,225 @@
+import contextlib
+import io
+import os
+import random
+import tempfile
+import time
+import unittest
+import zipfile
+
+from lua_static_check import cli, files, luatext, pe, scan, unpack
+from tests import samples
+
+TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
+
+
+class LuaText(unittest.TestCase):
+    def test_unescape(self):
+        self.assertEqual(luatext.unescape(rb"\104\x69\z   !\n\\"), b"hi!\n\\")
+
+    def test_literals(self):
+        values = [v for _, _, v in luatext.literals(rb"""a="x\"y" b='z' c=[==[q]]q]==]""")]
+        self.assertEqual(values, [b'x"y', b"z", b"q]]q"])
+
+    def test_plain_numbers(self):
+        self.assertEqual(luatext.plain_numbers("0x10+0x1p4+0xZ"), "16+16+0xZ")
+
+    def test_safe_removes_terminal_codes(self):
+        self.assertNotIn("\x1b", luatext.safe("\x1b[2Jhello"))
+
+
+class Unpackers(unittest.TestCase):
+    def one(self, source, protector):
+        results = unpack.unpack(source)
+        self.assertEqual([r.protector for r in results], [protector])
+        return results[0]
+
+    def test_base85(self):
+        data = bytes(range(256)) + bytes(8)
+        self.assertEqual(unpack.base85(samples.base85(data).encode()), data)
+
+    def test_lzw36(self):
+        data = b"abababababab" * 20 + bytes(range(256))
+        self.assertEqual(unpack.lzw36(samples.lzw36(data).encode()), data)
+
+    def test_luraph13_reads_every_program(self):
+        first = ["setfenv", "this is one long readable sentence", "modf", "rawget"]
+        second = ["another long readable sentence, number two", "gsub", "loadstring"]
+        result = self.one(samples.luraph13([(101, first), (13, second)]), "Luraph 13")
+        self.assertIn("this is one long readable sentence", result.texts)
+        self.assertIn("rawget", result.texts)
+        self.assertIn("loadstring", result.texts)
+        self.assertFalse(result.complete)
+        self.assertIn("<PACKED DATA>", result.loader)
+
+    def test_luraph14_opens_container_only(self):
+        data = bytes(range(256)) * 2
+        source = f"return({samples.quoted('LPH)' + samples.base85(data))})".encode()
+        result = self.one(source, "Luraph 14")
+        self.assertEqual(result.data, data)
+        self.assertFalse(result.complete)
+
+    def test_ironbrew2(self):
+        texts = [t * 6 for t in TEXTS]
+        self.assertEqual(self.one(samples.ironbrew2(texts), "IronBrew2").texts, texts)
+
+    def test_moonsec(self):
+        texts = TEXTS + ["local function", "return value", "get_players", "the quick brown fox jumps over it",
+                         "another readable text that fills the data", "string.format and table.concat",
+                         "print the result of the function and return"]
+        result = self.one(samples.moonsec(texts), "MoonSec V3")
+        self.assertEqual(result.texts, texts)
+        self.assertTrue(result.complete)
+
+    def test_psu(self):
+        texts = TEXTS + ["some longer text to make the container big enough for the check"]
+        result = self.one(samples.psu(texts), "PSU")
+        self.assertEqual(result.texts, texts)
+        self.assertTrue(result.complete)
+
+    def test_hidden_file(self):
+        random.seed(1)
+        data = b"MZ" + bytes(random.randrange(256) for _ in range(600))
+        result = self.one(samples.hidden_file(data), "Hidden file")
+        self.assertEqual(result.data, data)
+        self.assertIn("WINDOWS PROGRAM", result.label)
+
+    def test_plain_script_has_nothing_to_unpack(self):
+        self.assertEqual(unpack.unpack(b"local a = 'LPH' print(a)" * 50), [])
+
+    def test_damaged_data_does_not_crash(self):
+        random.seed(2)
+        good = [samples.luraph13([(101, ["a long readable sentence for the key"])]), samples.ironbrew2(TEXTS * 9),
+                samples.moonsec(TEXTS * 9), samples.psu(TEXTS * 9), samples.hidden_file(os.urandom(900))]
+        for source in good:
+            for _ in range(6):
+                broken = bytearray(source)
+                for _ in range(5):
+                    broken[random.randrange(len(broken))] = random.randrange(256)
+                unpack.unpack(bytes(broken[:random.randrange(len(broken))]))
+
+
+class Scan(unittest.TestCase):
+    def rules(self, source):
+        return {rule for _, rule in scan.scan(source).hits}
+
+    def test_clean_script(self):
+        report = scan.scan(b"local x = 1\nprint(x + 1)")
+        self.assertIsNone(report.level)
+        self.assertEqual(report.blind, [])
+
+    def test_plain_hit(self):
+        self.assertEqual(scan.scan(b"os.execute('calc')").level, scan.HIGH)
+
+    def test_escaped_text(self):
+        hidden = "".join("\\%d" % ord(c) for c in "powershell")
+        self.assertIn("starts programs", self.rules(f'f("{hidden}")'.encode()))
+
+    def test_base64_text(self):
+        import base64
+        hidden = base64.b64encode(b"https://discord.com/api/webhooks/1/abc").decode()
+        self.assertIn("sends data to a chat or paste site", self.rules(f'f("{hidden}")'.encode()))
+
+    def test_text_inside_a_protector(self):
+        self.assertIn("starts programs", self.rules(samples.ironbrew2(TEXTS * 5)))
+
+    def test_partly_read_files_are_reported(self):
+        self.assertTrue(scan.scan(samples.luraph13([(101, ["one long readable sentence for the key"])])).blind)
+
+    def test_patterns_stay_fast_on_packed_data(self):
+        text = "".join(random.Random(3).choices("0123456789ABCDEF", k=300_000))
+        started = time.perf_counter()
+        for _, _, pattern in scan.RULES:
+            pattern.findall(text)
+        scan.URL.findall(text)
+        self.assertLess(time.perf_counter() - started, 5)
+
+
+class Files(unittest.TestCase):
+    def test_zip_inside_zip(self):
+        inner, outer = io.BytesIO(), io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as z:
+            z.writestr("a.lua", "print(1)")
+        with zipfile.ZipFile(outer, "w") as z:
+            z.writestr("b.zip", inner.getvalue())
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "c.zip"), "wb") as handle:
+                handle.write(outer.getvalue())
+            names = [e.name for e in files.walk(folder)]
+        self.assertEqual(names, ["c.zip", "c.zip >> b.zip", "c.zip >> b.zip >> a.lua"])
+
+    def test_damaged_zip_is_reported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "c.zip"), "wb") as handle:
+                handle.write(b"PK\3\4 not really")
+            self.assertTrue(any(e.problem for e in files.walk(folder)))
+
+
+class Pe(unittest.TestCase):
+    def test_imports_and_abilities(self):
+        image = pe.PE(samples.dll({"KERNEL32.dll": ["CreateProcessW", "Sleep"], "WININET.dll": ["InternetOpenA"]}))
+        self.assertTrue(image.is_dll)
+        self.assertEqual(image.imports["KERNEL32.dll"], ["CreateProcessW", "Sleep"])
+        self.assertEqual({label for label, _ in image.abilities()}, {"starts programs", "goes online"})
+
+    def test_damaged(self):
+        good = samples.dll({"KERNEL32.dll": ["Sleep"]})
+        for data in (b"", b"MZ", b"MZ" + bytes(100), good[:200]):
+            with self.assertRaises(pe.NotPE):
+                pe.PE(data)
+
+
+class CommandLine(unittest.TestCase):
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.write("bad.lua", b"-- line one\nos.execute('x')\n")
+        self.write("good.lua", b"print(1)\n")
+        self.write("packed.lua", samples.ironbrew2(TEXTS * 5))
+        self.write("fake.lua", samples.dll({"KERNEL32.dll": ["WinExec"]}))
+
+    def write(self, name, data):
+        with open(os.path.join(self.folder, name), "wb") as handle:
+            handle.write(data)
+
+    def test_list(self):
+        code, out, _ = self.run_cli("list", self.folder)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"WINDOWS PROGRAM\s+fake\.lua\s+<-- look at this")
+
+    def test_scan(self):
+        code, out, _ = self.run_cli("scan", self.folder)
+        self.assertEqual(code, 1)
+        self.assertIn("[HIGH] bad.lua", out)
+        self.assertIn("[HIGH] fake.lua", out)
+        self.assertNotIn("good.lua", out)
+
+    def test_show(self):
+        _, out, _ = self.run_cli("show", self.folder, r"os\.execute")
+        self.assertIn("bad.lua:2", out)
+
+    def test_unpack_never_overwrites(self):
+        target = os.path.join(self.folder, "out")
+        packed = os.path.join(self.folder, "packed.lua")
+        self.assertEqual(self.run_cli("unpack", packed, "-o", target)[0], 0)
+        self.assertEqual(sorted(os.listdir(target)), ["00.bin", "00.texts.txt"])
+        self.assertEqual(self.run_cli("unpack", packed, "-o", target)[0], 2)
+
+    def test_pe(self):
+        code, out, _ = self.run_cli("pe", os.path.join(self.folder, "fake.lua"))
+        self.assertEqual(code, 0)
+        self.assertIn("starts programs: WinExec", out)
+
+    def test_missing_file(self):
+        self.assertEqual(self.run_cli("pe", os.path.join(self.folder, "nope"))[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

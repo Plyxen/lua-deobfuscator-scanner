@@ -1,0 +1,15 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Samples never belong in this repository
+*.lua
+*.bin
+*.dll
+*.exe
+*.zip
+*.rar
+/out/
+/samples/

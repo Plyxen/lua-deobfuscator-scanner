@@ -1,0 +1,216 @@
+"""Command line: list, scan, show, unpack, pe."""
+import argparse
+import collections
+import os
+import re
+import sys
+
+from . import __version__, files, scan as scanner
+from .luatext import safe, unescape
+from .pe import PE, NotPE
+from .unpack import unpack
+
+SKIP = {"zip", "rar", "7z", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
+
+
+def cmd_list(args):
+    entries = list(files.walk(args.path))
+    seen = collections.defaultdict(list)
+    for entry in entries:
+        if entry.problem:
+            print(f"{'?':>10}  {'NOT CHECKED':<16} {safe(entry.name)}  ({safe(entry.problem)})")
+            continue
+        sort = files.kind(entry.data)
+        mark = "  <-- look at this" if sort in files.ODD else ""
+        print(f"{len(entry.data):>10}  {sort:<16} {safe(entry.name)}{mark}")
+        seen[entry.sha256].append(entry.name)
+    copies = sum(len(names) - 1 for names in seen.values())
+    print(f"\n{sum(map(len, seen.values()))} files, {copies} of them exact copies")
+    return 0
+
+
+def cmd_scan(args):
+    done, high, unread = {}, 0, 0
+    for entry in files.walk(args.path):
+        if entry.problem:
+            unread += 1
+            print(f"\n[NOT CHECKED] {safe(entry.name)}: {safe(entry.problem)}")
+            continue
+        sort = files.kind(entry.data)
+        if sort in files.ODD and sort in SKIP:
+            high += 1
+            print(f"\n[HIGH] {safe(entry.name)}\n    is a {sort.lower()}, not a script (see the 'pe' command)")
+            continue
+        if sort in ("rar", "7z"):
+            unread += 1
+            print(f"\n[NOT CHECKED] {safe(entry.name)}: unpack this {sort} archive yourself first")
+            continue
+        if sort in SKIP or sort == "binary":
+            continue
+        if entry.sha256 in done:
+            continue
+        done[entry.sha256] = entry.name
+        report = scanner.scan(entry.data)
+        wanted = {k: v for k, v in report.hits.items() if args.all or k[0] != scanner.INFO}
+        urls = report.urls
+        if not (wanted or report.protectors or report.blind or (urls and args.all)):
+            continue
+        high += report.level == scanner.HIGH
+        unread += bool(report.blind)
+        print(f"\n[{report.level or '-'}] {safe(entry.name)}")
+        for (level, rule), hits in wanted.items():
+            listed = ", ".join(f"{safe(t, 60)} x{n}" for t, n in hits.most_common(6))
+            print(f"    {level:<6} {rule}: {listed}")
+        for result in report.protectors:
+            print(f"    PACKED {result.protector} ({result.label}), {len(result.texts)} texts found")
+        for reason in dict.fromkeys(report.blind):
+            print(f"    BLIND  {reason}")
+        for url in urls[:20]:
+            print(f"    URL    {safe(url)}")
+        if len(urls) > 20:
+            print(f"    URL    ... and {len(urls) - 20} more")
+    print(f"\n{len(done)} different scripts read, {high} files with HIGH findings, "
+          f"{unread} files not (fully) checked")
+    print("A finding is a reason to read that code, not proof. No findings is not proof that a script is safe.")
+    return 1 if high else 0
+
+
+def cmd_show(args):
+    try:
+        pattern = re.compile(args.pattern, re.I)
+    except re.error as error:
+        print(f"bad search pattern: {error}", file=sys.stderr)
+        return 2
+    total = 0
+    for entry in files.walk(args.path):
+        if entry.problem or files.kind(entry.data) in SKIP:
+            continue
+        lines = entry.data.decode("utf-8", "replace").split("\n")
+        hits = []
+        for number, line in enumerate(lines):
+            plain = unescape(line.encode("utf-8")).decode("utf-8", "replace") if "\\" in line else line
+            match = pattern.search(line) or pattern.search(plain)
+            if match:
+                hits.append((number, line if pattern.search(line) else plain, match.start()))
+        for number, line, at in hits[:args.max]:
+            total += 1
+            print(f"\n{safe(entry.name)}:{number + 1}")
+            for i in range(max(0, number - args.context), min(len(lines), number + args.context + 1)):
+                body = line[max(0, at - 100):] if i == number else lines[i]
+                print(f"  {'>' if i == number else ' '} {safe(body.strip(chr(13)), 240)}")
+        if len(hits) > args.max:
+            print(f"  ... {len(hits) - args.max} more in this file (use --max)")
+    print(f"\n{total} places shown")
+    return 0
+
+
+def cmd_unpack(args):
+    with open(args.file, "rb") as handle:
+        source = handle.read(files.MAX_FILE)
+    results = unpack(source)
+    if not results:
+        print("No known protector or hidden file found.")
+        return 1
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+    for i, result in enumerate(results):
+        print(f"\n#{i} {result.protector} ({safe(result.label)}): {len(result.data)} bytes, "
+              f"{len(result.texts)} texts{', fully opened' if result.complete else ''}")
+        for note in result.notes:
+            print(f"    note: {safe(note)}")
+        for text in result.texts[:args.texts]:
+            print(f"    {safe(text, 160)}")
+        if len(result.texts) > args.texts:
+            print(f"    ... {len(result.texts) - args.texts} more")
+        if args.out:
+            # never keep a runnable extension
+            outputs = [("bin", result.data), ("texts.txt", "\n".join(result.texts).encode("utf-8", "replace"))]
+            if result.loader:
+                outputs.append(("loader.txt", result.loader.encode("utf-8", "replace")))
+            for suffix, data in outputs:
+                target = os.path.join(args.out, f"{i:02d}.{suffix}")
+                try:
+                    with open(target, "xb") as handle:
+                        handle.write(data)
+                except FileExistsError:
+                    print(f"    {target} already exists, not overwritten", file=sys.stderr)
+                    return 2
+    if args.out:
+        print(f"\nSaved to {args.out}. These files come from an untrusted script: read them, do not run them.")
+    return 0
+
+
+def cmd_pe(args):
+    with open(args.file, "rb") as handle:
+        data = handle.read(files.MAX_FILE)
+    try:
+        pe = PE(data)
+    except NotPE as error:
+        print(error, file=sys.stderr)
+        return 2
+    print(f"{pe.bits}-bit {'DLL' if pe.is_dll else 'program'}, {len(data)} bytes")
+    for name, size, value in pe.section_entropy():
+        print(f"    section {safe(name):<9} {size:>9} bytes, entropy {value:.1f}"
+              f"{'  <-- packed or encrypted?' if value > 7.2 else ''}")
+    if pe.writable_code:
+        print(f"    writable code in: {safe(', '.join(pe.writable_code))}")
+    if pe.extra:
+        print(f"    {pe.extra} extra bytes after the end (a signature, or hidden data)")
+    print("\nUses:")
+    for library, functions in pe.imports.items():
+        print(f"    {safe(library)}: {len(functions)} functions")
+    print("\nAbilities worth checking:")
+    for label, hits in pe.abilities():
+        print(f"    {label}: {safe(', '.join(hits))}")
+    text = "\n".join(sorted(pe.strings()))
+    for level, rule, pattern in scanner.RULES[:6]:
+        hits = sorted({m[0] for m in pattern.finditer(text)})
+        if hits:
+            print(f"    text, {rule}: {safe(', '.join(hits))}")
+    for url in sorted({m[0] for m in scanner.URL.finditer(text)})[:30]:
+        print(f"    URL {safe(url)}")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="lua-static-check",
+        description="Check untrusted Lua scripts without running them.")
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("list", help="list files and what they really are")
+    p.add_argument("path")
+    p.set_defaults(run=cmd_list)
+
+    p = commands.add_parser("scan", help="search scripts for risky behaviour")
+    p.add_argument("path")
+    p.add_argument("--all", action="store_true", help="also show INFO findings")
+    p.set_defaults(run=cmd_scan)
+
+    p = commands.add_parser("show", help="show the code around a search pattern")
+    p.add_argument("path")
+    p.add_argument("pattern")
+    p.add_argument("--context", type=int, default=3, help="lines before and after (default 3)")
+    p.add_argument("--max", type=int, default=20, help="hits per file (default 20)")
+    p.set_defaults(run=cmd_show)
+
+    p = commands.add_parser("unpack", help="open protected scripts and hidden files")
+    p.add_argument("file")
+    p.add_argument("-o", "--out", help="folder to save the results in")
+    p.add_argument("--texts", type=int, default=40, help="texts to print per result (default 40)")
+    p.set_defaults(run=cmd_unpack)
+
+    p = commands.add_parser("pe", help="describe a Windows program or DLL")
+    p.add_argument("file")
+    p.set_defaults(run=cmd_pe)
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except FileNotFoundError as error:
+        print(f"not found: {error.filename}", file=sys.stderr)
+        return 2
