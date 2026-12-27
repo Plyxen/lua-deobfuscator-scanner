@@ -118,6 +118,10 @@ class Scan(unittest.TestCase):
     def test_plain_hit(self):
         self.assertEqual(scan.scan(b"os.execute('calc')").level, scan.HIGH)
 
+    def test_a_variable_called_storage_is_harmless(self):
+        self.assertEqual(self.rules(b"local storage = {}"), set())
+        self.assertIn("looks for logins or wallets", self.rules(b"f('Discord/Local Storage/x')"))
+
     def test_escaped_text(self):
         hidden = "".join("\\%d" % ord(c) for c in "powershell")
         self.assertIn("starts programs", self.rules(f'f("{hidden}")'.encode()))
