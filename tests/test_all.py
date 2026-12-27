@@ -71,6 +71,13 @@ class Unpackers(unittest.TestCase):
         self.assertEqual(result.texts, texts)
         self.assertTrue(result.complete)
 
+    def test_moonsec_that_starts_with_a_long_picture(self):
+        # mostly digits: few zero bytes and few letters to recognise the two keys by
+        path = " ".join("%d.%03d,%d.%03d" % (i % 64, i * 37 % 1000, i * 7 % 64, i * 91 % 1000) for i in range(900))
+        texts = ['<svg viewBox="0 0 64 64"><path d="M%s"/></svg>' % path, "Hotkeys", "Slow motion", "MISC"]
+        for key in (18, 77, 201):
+            self.assertEqual(self.one(samples.moonsec(texts, key=key), "MoonSec V3").texts, texts)
+
     def test_psu(self):
         texts = TEXTS + ["some longer text to make the container big enough for the check"]
         result = self.one(samples.psu(texts), "PSU")

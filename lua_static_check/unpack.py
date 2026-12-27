@@ -56,6 +56,9 @@ class Reader:
         return value
 
 
+_READABLE = bytes([9, 10, 13, *range(32, 127)])
+
+
 # --- shared encodings -------------------------------------------------------
 
 def hex_rle(body):
@@ -160,9 +163,6 @@ def luraph_keys(loader):
 def _xor(left, right):
     size = len(left)
     return (int.from_bytes(left, "little") ^ int.from_bytes(right, "little")).to_bytes(size, "little")
-
-
-_READABLE = bytes([9, 10, 13, *range(32, 127)])
 
 
 class _Stream:
@@ -350,7 +350,10 @@ def _moonsec_texts(functions):
     hidden = [c for c in raw if len(c) > 1 and c[0] > 127]
 
     def score(key):
-        return sum(97 <= (x + key & 255) <= 122 or (x + key & 255) in (32, 95) for c in hidden for x in c[1:])
+        # whole texts that become readable count first, then ordinary letters
+        plain = [bytes(x + key & 255 for x in c[1:]) for c in hidden]
+        return (sum(not c.translate(None, _READABLE) for c in plain),
+                sum(97 <= x <= 122 or x in (32, 95) for c in plain for x in c))
 
     key = max(range(256), key=score) if hidden else 0
     out = []
@@ -372,17 +375,28 @@ def moonsec(source):
             sample = _moonsec_bytes(value, key, 6000)
             return sum(sample.count(w) for w in _WORDS) + sample.count(b"\0") / 60
 
-        data = _moonsec_bytes(value, max(range(256), key=score))
         best = None
-        for order in itertools.permutations("ICFN"):
-            for tags in itertools.permutations(range(7), 3):
-                try:
-                    functions = _moonsec_parse(data, order, tags)
-                except (Bad, struct.error, RecursionError):
-                    continue
-                size = sum(len(c) for f in functions for c in f)
-                if best is None or size > best[0]:
-                    best = size, functions
+        # the right key usually scores highest, but not always
+        likely = sorted(range(256), key=score, reverse=True)[:4]
+        zeros = sorted(range(256), key=lambda k: _moonsec_bytes(value, k, 400).count(b"\0"), reverse=True)[:4]
+        data = _moonsec_bytes(value, likely[0])
+        for key in dict.fromkeys(likely + zeros):
+            attempt = _moonsec_bytes(value, key)
+            if printable(attempt):
+                data = attempt
+                break
+            for order in itertools.permutations("ICFN"):
+                for tags in itertools.permutations(range(7), 3):
+                    try:
+                        functions = _moonsec_parse(attempt, order, tags)
+                    except (Bad, struct.error, RecursionError):
+                        continue
+                    size = sum(len(c) for f in functions for c in f)
+                    if best is None or size > best[0]:
+                        best = size, functions
+            if best and best[0]:
+                data = attempt
+                break
         if best and best[0]:
             results.append(Result("MoonSec V3", f"{len(best[1])} functions", data,
                                   _moonsec_texts(best[1]), complete=True))
