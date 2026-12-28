@@ -1,15 +1,22 @@
-"""Find files, look inside zip archives, and tell what a file really is."""
+"""Find files, look inside archives, and tell what a file really is."""
 import collections
 import errno
 import hashlib
 import io
 import math
 import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
 import zipfile
+import zlib
 
 MAX_FILE = 60_000_000      # bytes read from one file
 MAX_ARCHIVE = 500_000_000  # bytes unpacked from one top-level archive
 MAX_DEPTH = 4              # zip inside zip inside zip ...
+MAX_SECONDS = 120          # time to unpack one rar, 7z, cab or tar
 
 MAGIC = (
     (b"MZ", "WINDOWS PROGRAM"),
@@ -17,6 +24,10 @@ MAGIC = (
     (b"PK\3\4", "zip"),
     (b"Rar!", "rar"),
     (b"7z\xbc\xaf", "7z"),
+    (b"MSCF", "cab"),
+    (b"\x1f\x8b", "gz"),
+    (b"BZh", "bz2"),
+    (b"\xfd7zXZ\0", "xz"),
     (b"\x1bLJ", "LUAJIT BYTECODE"),
     (b"\x1bLua", "LUA BYTECODE"),
     (b"\x4c\0\0\0\x01\x14\x02", "SHORTCUT"),
@@ -27,14 +38,29 @@ MAGIC = (
 #: Kinds that deserve a look when they turn up in a folder of scripts.
 ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "LUA BYTECODE", "LUAJIT BYTECODE"}
 #: Kinds that are not read as a script.
-NOT_SCRIPTS = {"zip", "rar", "7z", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
+OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar"}
+NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
 
 
 def kind(data):
     for magic, name in MAGIC:
         if data.startswith(magic):
             return name
+    if data[257:262] == b"ustar":
+        return "tar"
+    if utf16(data):
+        return "text"
     return "binary" if b"\0" in data[:4000] else "text"
+
+
+def utf16(data):
+    """The codec name when the data is UTF-16 text, which Windows scripts often are."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return "utf-16"
+    start = data[:400]
+    if len(start) >= 8 and start[1::2].count(0) > 0.9 * len(start[1::2]) and 0 not in start[::2]:
+        return "utf-16-le"
+    return None
 
 
 def entropy(data):
@@ -46,12 +72,18 @@ def entropy(data):
 
 
 class Entry:
-    """One file, on disk or inside an archive. ``problem`` says why it could not be read."""
+    """One file, on disk or inside an archive.
 
-    def __init__(self, name, data=b"", problem=None):
+    ``problem`` says why it could not be read. ``same_as`` names a file that was read and has the same
+    size and checksum, so a locked file with it was checked after all.
+    """
+
+    def __init__(self, name, data=b"", problem=None, same_as=None, mark=None):
         self.name = name
         self.data = data
         self.problem = problem
+        self.same_as = same_as
+        self.mark = mark  # (size, checksum) of a locked file
 
     @property
     def sha256(self):
@@ -70,7 +102,8 @@ def _inside_zip(name, data, depth, budget):
             continue
         inner = f"{name} >> {info.filename}"
         if info.flag_bits & 1:
-            yield Entry(inner, problem="password protected, NOT CHECKED")
+            yield Entry(inner, problem="password protected, NOT CHECKED",
+                        mark=(info.file_size, info.CRC) if info.CRC else None)
             continue
         if info.file_size > MAX_FILE or info.file_size > budget[0]:
             yield Entry(inner, problem="too large, NOT CHECKED")
@@ -84,17 +117,107 @@ def _inside_zip(name, data, depth, budget):
         yield from _expand(inner, content, depth + 1, budget)
 
 
+def _tar_program():
+    """The archive reader that comes with Windows 10 and newer, or bsdtar elsewhere."""
+    if os.name == "nt":
+        path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tar.exe")
+        return path if os.path.isfile(path) else None
+    return shutil.which("bsdtar")
+
+
+def _run_tar(arguments, limit):
+    """Run it without a window or input. Returns (output, True if it ended well)."""
+    process = subprocess.Popen(
+        [_tar_program(), *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    timer = threading.Timer(MAX_SECONDS, process.kill)
+    timer.start()
+    try:
+        output = process.stdout.read(limit + 1)
+        if len(output) > limit:
+            process.kill()
+        process.stdout.close()
+        return output, process.wait() == 0
+    finally:
+        timer.cancel()
+
+
+def _inside_other(name, data, depth, budget):
+    """Files inside a rar, 7z and so on. They are read from a stream and never written to disk."""
+    if not _tar_program():
+        yield Entry(name, problem="this archive type cannot be opened here, NOT CHECKED")
+        return
+    handle, path = tempfile.mkstemp(suffix=".bin")
+    try:
+        with os.fdopen(handle, "wb") as target:
+            target.write(data)
+        listing, _ = _run_tar(["-tf", path], 5_000_000)
+        # "@file" copies the files of one archive into a new one, here a plain tar on standard output
+        stream, good = _run_tar(["-cf", "-", "--format=pax", "@" + path], budget[0])
+    except OSError as error:
+        yield Entry(name, problem=f"cannot unpack: {error}")
+        return
+    finally:
+        os.unlink(path)
+    expected = sum(map(bool, listing.splitlines()))  # folders too, they are not always marked as such
+    found = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as archive:
+            for info in archive:
+                if info.isdir():
+                    found += 1
+                    continue
+                inner = f"{name} >> {info.name}"
+                if not info.isreg():
+                    found += 1
+                    yield Entry(inner, problem="a link, not a file")
+                    continue
+                if info.size > MAX_FILE or info.size > budget[0]:
+                    found += 1
+                    yield Entry(inner, problem="too large, NOT CHECKED")
+                    continue
+                content = archive.extractfile(info).read()
+                if len(content) < info.size:
+                    break
+                found += 1
+                budget[0] -= info.size
+                yield from _expand(inner, content, depth + 1, budget)
+    except (tarfile.TarError, EOFError, OSError, ValueError):
+        good = False
+    if found < expected or not good or not expected:
+        amount = f"{expected - found} of {expected} files" if found < expected else "some files may be missing:"
+        yield Entry(name, problem=f"{amount if expected else 'it'} could not be opened "
+                                  "(password, damage or size), NOT CHECKED")
+
+
 def _expand(name, data, depth, budget):
     yield Entry(name, data)
-    if data[:4] == b"PK\3\4":
+    sort = kind(data)
+    if sort == "zip" or sort in OTHER_ARCHIVES:
         if depth < MAX_DEPTH:
-            yield from _inside_zip(name, data, depth, budget)
+            yield from (_inside_zip if sort == "zip" else _inside_other)(name, data, depth, budget)
         else:
             yield Entry(name, problem="archives nested too deeply, NOT CHECKED")
 
 
 def walk(path):
-    """Yield an Entry for every file below ``path``, including files inside zips."""
+    """Yield an Entry for every file below ``path``, including files inside archives."""
+    read, locked = {}, []
+    for entry in _walk(path):
+        if entry.mark:
+            locked.append(entry)
+            continue
+        if not entry.problem:
+            read.setdefault((len(entry.data), zlib.crc32(entry.data)), entry.name)
+        yield entry
+    for entry in locked:  # last, because an unpacked copy may come after the archive
+        entry.same_as = read.get(entry.mark)
+        if entry.same_as:
+            entry.problem = f"password protected, but the same size and checksum as {entry.same_as}"
+        yield entry
+
+
+def _walk(path):
     if not os.path.exists(path):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
     closed = []  # folders that could not be opened

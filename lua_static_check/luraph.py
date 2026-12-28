@@ -298,8 +298,22 @@ def _wordy(text):
     return sum(_WEIGHT[v] > 0 for v in text.lower()) >= 0.8 * len(text)
 
 
+def _by_function(found, gap=48):
+    """Group (start, end, key, text) into functions: their strings lie together and share a key."""
+    groups, last = [], None
+    for start, end, key, text in found:
+        if last is None or key != last[1] or start - last[0] > gap:
+            groups.append([])
+        groups[-1].append(text)
+        last = end, key
+    return groups
+
+
 def texts13(data, add):
-    """Return (texts of the protector's own program, texts of the script), the second is None if not found."""
+    """Return (texts of the protector's own program, texts of the script), both per function.
+
+    The second is None if it was not found.
+    """
     marker, lengths = _marker(data, add)
     readers = [_Reader13(data, add, marker, junk) for junk in lengths]
     if len(readers) > 1:
@@ -312,6 +326,10 @@ def texts13(data, add):
             return own, main
         best = max(best, (own, None), key=lambda found: len(found[0]))
     return best
+
+
+def _groups13(hits):
+    return _by_function((h.pos, h.pos + 5 + h.size, h.mul, h.text) for h in hits)
 
 
 def _programs(reader):
@@ -335,9 +353,9 @@ def _programs(reader):
                 own += between
                 reader.second = second[0]
                 hits, _ = reader.read(pos, [second[1]])
-                return [h.text for h in own], [h.text for h in hits]
+                return _groups13(own), _groups13(hits)
         pos += 1
-    return [h.text for h in own], None
+    return _groups13(own), None
 
 
 # --- Luraph 14 --------------------------------------------------------------
@@ -355,7 +373,10 @@ def _varint(data, pos):
 
 
 def texts14(data):
-    """The strings of a Luraph 14 file: marker, size in 7-bit steps, text. None if they cannot be read."""
+    """The strings of a Luraph 14 file: marker, size in 7-bit steps, text. Per function.
+
+    None if they cannot be read.
+    """
     def record(pos):
         size, start = _varint(data, pos + 1)
         return start, start + size if size and start + size <= len(data) else 0
@@ -388,14 +409,14 @@ def texts14(data):
 
 
 def _all14(data, marker, record, key):
-    texts, pos, last = [], 0, -999
+    found, pos, last = [], 0, -999
     while (pos := data.find(marker, pos)) >= 0:
         start, end = record(pos)
         text = key.own(data[start:end]) if end else b""
         # a short text proves little, so only trust it close to another one
         if text and readable(text) and (len(text) >= 6 or pos - last <= (200 if len(text) >= 3 else 30)):
-            texts.append(text)
+            found.append((pos, end, 0, text))
             pos = last = end
         else:
             pos += 1
-    return texts
+    return _by_function(found)

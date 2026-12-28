@@ -1,9 +1,12 @@
 """Write a report in plain words about what a script can do. It never contains the script's code."""
 import collections
+import concurrent.futures
+import os
 import re
 
 from . import files, scan as scanner
 from .luatext import safe
+from .pe import PE, NotPE
 
 # (heading, what it means, names that show it)
 ABILITIES = tuple((name, meaning, re.compile(pattern)) for name, meaning, pattern in (
@@ -70,30 +73,71 @@ def abilities(text):
     return found
 
 
+READ, PROGRAM, UNREADABLE, NOTE, SMALL, FINE = VERDICTS = (
+    "READ IT FIRST", "PROGRAM, not a script", "Not fully readable", "Nothing bad found, read the note",
+    "Nothing bad found, small parts unread", "Nothing bad found")
+PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT")
+
+
 def verdict(report):
     if report.level == scanner.HIGH:
-        return "READ IT FIRST"
-    if report.mostly:
-        return "Nothing bad found, small parts unread"
-    if report.blind:
-        return "Not fully readable"
-    return "Nothing bad found"
+        return READ
+    if report.blind and not report.mostly:
+        return UNREADABLE
+    if report.level == scanner.NOTE:
+        return NOTE
+    return SMALL if report.blind else FINE
+
+
+def reasons(hits, *levels):
+    """Findings as short Markdown texts."""
+    return [f"{rule} ({_some(found, 4)})" for (level, rule), found in hits.items() if level in levels]
+
+
+def _program(data):
+    """Markdown lines about a program, DLL or shortcut."""
+    lines = []
+    try:
+        image = PE(data)
+    except NotPE:
+        pass
+    else:
+        lines.append(f"- {image.bits}-bit {'DLL' if image.is_dll else 'program'}")
+        lines += [f"- **{label.capitalize()}:** {_some(hits)}" for label, hits in image.abilities()]
+        packed = [name for name, _, value in image.section_entropy() if value > 7.2]
+        if packed:
+            lines.append(f"- **Maybe packed or encrypted**, so this list can be incomplete: {_some(packed)}")
+    found = scanner.scan_program(data)
+    lines += [f"- **In its text:** {reason}" for reason in reasons(found.hits, scanner.HIGH)]
+    if found.urls:
+        lines.append(f"- **Web addresses:** {_some(found.urls, 10)}")
+    return lines or ["- Nothing special was found in it."]
 
 
 def describe(name, data):
-    """Return (verdict, headings, Markdown lines) for one script."""
-    report = scanner.scan(data)
+    """Return (verdict, headings, Markdown lines, reasons) for one file."""
+    if files.kind(data) in PROGRAMS:
+        lines = _program(data)
+        return PROGRAM, [], [f"## {_code(name, 200)}", "", f"**{PROGRAM}** ({files.kind(data).lower()})", "",
+                             *lines, ""], []
+    report = scanner.scan(data, name)
     found = abilities(report.text)
+    why, notes = reasons(report.hits, scanner.HIGH), reasons(report.hits, scanner.NOTE)
     lines = [f"## {_code(name, 200)}", "", f"**{verdict(report)}**", ""]
-    if report.level == scanner.HIGH:
-        rules = [f"{rule} ({_some(hits, 4)})" for (level, rule), hits in report.hits.items() if level == scanner.HIGH]
-        lines += [f"- **Why:** {'; '.join(rules)}"]
+    lines += [f"- **Why:** {reason}" for reason in why]
+    lines += [f"- **Good to know:** {reason}" for reason in notes]
+    lines += [f"- **Switched off**, only in comments: {reason}"
+              for reason in reasons(report.off, scanner.HIGH, scanner.NOTE)]
+    lines += [f"- **Named but not used**, as far as the text shows: {reason}"
+              for reason in reasons(report.declared, scanner.HIGH)]
     for result in report.protectors:
         opened = "all of its text was opened" if result.complete else \
             "nearly all of its text was opened" if result.mostly else "only partly opened"
         what = "Hidden file inside" if result.protector == "Hidden file" else f"Packed with {_code(result.protector)}"
         lines.append(f"- **{what}** ({_code(result.label)}): {opened}, "
                      f"{len(result.texts)} text{'' if len(result.texts) == 1 else 's'}")
+        if result.protector == "Hidden file" and files.kind(result.data) in PROGRAMS:
+            lines += ["  " + line for line in _program(result.data)]
     for reason in dict.fromkeys(report.blind):
         lines.append(f"- **Not checked:** {safe(reason)}")
 
@@ -125,7 +169,7 @@ def describe(name, data):
             lines.append(f"- Other: {_some(others, 20)}")
 
     for result in report.protectors:
-        rows = []
+        rows, parts = [], sum(map(bool, result.functions))
         for number, texts in enumerate(result.functions):
             hits = abilities("\n".join(texts))
             if hits:
@@ -133,34 +177,65 @@ def describe(name, data):
                 rows.append(f"| {part} | {', '.join(hits)} | {_some(sorted(set().union(*hits.values())), 6)} |")
         if rows:
             lines += ["", f"**Where in the {_code(result.protector)} part** "
-                      + ("" if result.names else f" ({len(result.functions)} functions, only the ones that matter)"), "",
-                      f"| {'Part' if result.names else 'Function'} | Ability | Found |", "|---|---|---|"] + rows
-    return verdict(report), list(found), lines + [""]
+                      f"({parts} parts with text, only the ones that matter)", "",
+                      "| Function | Ability | Found |", "|---|---|---|"] + rows
+    return verdict(report), list(found), lines + [""], why + notes
 
 
-def write(path):
-    """Return a Markdown report about every script below ``path``."""
-    table, details, seen, skipped = [], [], set(), []
+Checked = collections.namedtuple("Checked", "name verdict headings lines reasons")
+
+
+def _describe(item):
+    return Checked(item[0], *describe(*item))
+
+
+def in_parallel(function, items, jobs=None):
+    """``[function(item) ...]`` for (name, data) items, in several processes when that is worth it."""
+    jobs = jobs or min(4, max(1, (os.cpu_count() or 2) // 2))
+    if jobs < 2 or sum(len(data) for _, data in items) < 3_000_000:
+        return [function(item) for item in items]
+    # the big ones first, so that no process is left with a long one at the end
+    order = sorted(range(len(items)), key=lambda i: -len(items[i][1]))
+    with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
+        done = dict(zip(order, pool.map(function, [items[i] for i in order])))
+    return [done[i] for i in range(len(items))]
+
+
+def check(path, jobs=None):
+    """Check every file below ``path``. Returns (list of Checked, worst first, and files that could not be read)."""
+    todo, seen, skipped = [], set(), []
     for entry in files.walk(path):
         if entry.problem:
-            skipped.append((entry.name, entry.problem))
+            skipped.append(entry)
             continue
         sort = files.kind(entry.data)
-        if sort in ("rar", "7z") or sort in files.ODD and sort in files.NOT_SCRIPTS:
-            skipped.append((entry.name, f"this is a {sort.lower()}, not a script"))
-            continue
-        if sort in files.NOT_SCRIPTS or sort == "binary" or entry.sha256 in seen:
+        if sort == "binary" and entry.name.lower().endswith((".lua", ".ljbc", ".luac", *scanner.OTHER_SCRIPTS)):
+            skipped.append(files.Entry(entry.name, problem="unknown binary data, NOT CHECKED"))
+        if sort == "binary" or sort in files.NOT_SCRIPTS and sort not in PROGRAMS or entry.sha256 in seen:
             continue
         seen.add(entry.sha256)
-        result, headings, lines = describe(entry.name, entry.data)
-        table.append(f"| {_code(entry.name, 200)} | {result} | {', '.join(headings) or '-'} |")
-        details += lines
+        todo.append((entry.name, entry.data))
+    return sorted(in_parallel(_describe, todo, jobs), key=lambda c: VERDICTS.index(c.verdict)), skipped
+
+
+def write(path, jobs=None):
+    """Return a Markdown report about every script and program below ``path``."""
+    checked, skipped = check(path, jobs)
+    counts = collections.Counter(c.verdict for c in checked)
     out = ["# Script report", "",
            "Made by lua-static-check by reading only. Nothing was run.", "",
-           "- **A name in this report means the script contains it**, not that it uses it or that it is malware. "
-           "Code that is switched off counts too.",
+           "- **A name in this report means the script contains it**, not that it is malware. "
+           "Code that is switched off is listed apart.",
            "- **\"Nothing bad found\" is not a guarantee.** Text that is still packed cannot be checked.", "",
-           "| Script | Result | What it can do |", "|---|---|---|"] + table + [""]
-    if skipped:
-        out += ["## Not checked", ""] + [f"- {_code(n, 200)}: {safe(p)}" for n, p in skipped] + [""]
-    return "\n".join(out + details), len(table)
+           "| Result | Files |", "|---|---|"]
+    out += [f"| {v} | {counts[v]} |" for v in VERDICTS if counts[v]]
+    out += [f"| **Total** | {len(checked)} |", "", "| Script | Result | What it can do |", "|---|---|---|"]
+    out += [f"| {_code(c.name, 200)} | {c.verdict} | {', '.join(c.headings) or '-'} |" for c in checked] + [""]
+    unread = [e for e in skipped if not e.same_as]
+    if unread:
+        out += ["## Not checked", ""] + [f"- {_code(e.name, 200)}: {safe(e.problem)}" for e in unread] + [""]
+    if len(unread) < len(skipped):
+        out += ["## Locked, but checked through a copy", ""]
+        out += [f"- {_code(e.name, 200)}: same size and checksum as {_code(e.same_as, 200)}" for e in skipped if e.same_as]
+        out.append("")
+    return "\n".join(out + [line for c in checked for line in c.lines]), len(checked)

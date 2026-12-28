@@ -210,8 +210,22 @@ _ABOUT = ("The script's own text was opened, but not the order of its steps. "
           "A few texts can be missing or wrong.")
 
 
+_VERSION = re.compile(rb"Luraph\s+(?:Obfuscator\s+)?v?(\d+(?:\.\d+)*)", re.I)
+
+
+def _luraph_result(protector, label, data, own, main, note, loader):
+    """``own`` and ``main`` are lists of functions, each a list of raw texts."""
+    parts = [("the protector itself", [t for f in own for t in f])] if own else []
+    parts += [(f"script, function {i}", f) for i, f in enumerate(main or (), 1)]
+    parts = [(name, _decoded(texts)) for name, texts in parts]
+    return Result(protector, label, data, _flat([texts for _, texts in parts]), [note], loader, mostly=bool(main),
+                  functions=[t for _, t in parts] if main else (), names=[n for n, _ in parts] if main else ())
+
+
 def luraph(source):
     results = []
+    version = _VERSION.search(source[:2000])
+    version = f", says it is version {version[1].decode()}" if version else ""
     for start, end, value in literals(source, 200):
         if value[:3] != b"LPH":
             continue
@@ -220,16 +234,18 @@ def luraph(source):
         body = value[4:]
         if value[3:4] == b")":
             data = base85(body)
-            texts = texts14(data)
-            results.append(Result(
-                "Luraph 14", "base85 container", data, _decoded(texts or ()), loader=loader, mostly=bool(texts),
-                notes=[_ABOUT if texts else "Container opened, but its text is NOT readable here."]))
+            main = texts14(data)
+            results.append(_luraph_result(
+                "Luraph 14", "base85 container" + version, data, (), main,
+                _ABOUT if main else "Container opened, but its text is NOT readable here.", loader))
             continue
         try:
             data, bad = hex_rle(body)
         except Bad:
-            continue
+            data, bad = b"", 0
         if not data or bad > len(body) // 100:
+            results.append(Result("Luraph", "unknown layout" + version, value, loader=loader,
+                                  notes=["This version of Luraph cannot be opened here: treat it as NOT checked."]))
             continue
         own, main = [], None
         for step in luraph_steps(loader):
@@ -237,9 +253,7 @@ def luraph(source):
             if own:
                 break
         note = _ABOUT if main else "Only the protector's own text was opened: treat the script as NOT checked."
-        parts = [_decoded(own), _decoded(main or [])]
-        results.append(Result("Luraph 13", "hex container", data, _flat(parts), [note], loader, mostly=bool(main),
-                              functions=parts if main else (), names=("the protector itself", "the script")))
+        results.append(_luraph_result("Luraph 13", "hex container" + version, data, own, main, note, loader))
     return results
 
 

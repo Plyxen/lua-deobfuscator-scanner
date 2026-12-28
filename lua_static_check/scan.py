@@ -2,12 +2,15 @@
 import base64
 import binascii
 import collections
+import os
 import re
 
-from .luatext import unescape
+from . import files
+from .luatext import split_comments, strings, unescape
 from .unpack import unpack
 
-HIGH, MEDIUM, INFO = "HIGH", "MEDIUM", "INFO"
+#: NOTE findings are normal enough not to be an alarm, but the user should know about them.
+HIGH, NOTE, MEDIUM, INFO = "HIGH", "NOTE", "MEDIUM", "INFO"
 
 RULES = (
     (HIGH, "starts programs",
@@ -21,10 +24,23 @@ RULES = (
     (HIGH, "looks for logins or wallets",
      r"\bssfn|loginusers|config\.vdf|localstorage|local storage[\\/]|leveldb|Login Data|\bCookies\b|\bwallet|metamask|\bexodus(?:[\\/]|\.wallet)|"
      r"discord(?:canary|ptb)?[\\/]+(?:local|leveldb)", re.I),
-    (HIGH, "sends data to a chat or paste site",
-     r"discord(?:app)?\.com/api/webhooks|api\.telegram\.org|pastebin\.com|hastebin|transfer\.sh|anonfiles|\bngrok\b", re.I),
+    (HIGH, "can send data to a chat or upload site",
+     r"discord(?:app)?\.com/api/(?:v\d+/)?webhooks|api\.telegram\.org|pastebin\.com/api|transfer\.sh|anonfiles|"
+     r"\bngrok\b|webhook\.site", re.I),
+    (HIGH, "runs downloaded text as code",
+     r"(?:(?<![\w.:])load|_G\.load|\bloadstring)\s*\(\s*(?:game\s*:\s*HttpGet|http\.\w+|network\.\w+|\w*(?:response|body)\w*\b|\w+\.body\b)", re.I),
+    (HIGH, "turns off protection",
+     r"(?:Add|Set)-MpPreference|DisableRealtimeMonitoring|DisableAntiSpyware|\bWinDefend\b|advfirewall|"
+     r"vssadmin\s+delete", re.I),
+    (HIGH, "hides a command",
+     r"-enc(?:odedcommand)?\s+[A-Za-z0-9+/=]{16,}|-w(?:indowstyle)?\s+hidden|-ex\w*\s+bypass", re.I),
     (HIGH, "registry or start-up",
      r"\bReg(?:Open|Set|Create|Query|Delete)(?:Key|Value)\w*|HKEY_\w+|CurrentVersion\\+Run", 0),
+    (NOTE, "loads text from a paste site, which its owner can change at any time",
+     r"(?:pastebin\.com|hastebin\.\w+|rentry\.\w+|paste\.ee|ghostbin\.\w+|controlc\.com)/[\w/]+", re.I),
+    (NOTE, "runs a saved setting, a file or copied text as code",
+     r"(?:(?<![\w.:])load|_G\.load|\bloadstring)\s*\(\s*(?:ui\.get|database\.read|readfile|files\.read|clipboard\.\w+)", 0),
+    (NOTE, "puts its own machine code into the program", r"\bFlushInstructionCache\b", 0),
     (MEDIUM, "touches memory or other programs",
      r"VirtualAlloc(?:Ex)?\b|WriteProcessMemory|CreateRemoteThread|OpenProcess\b|CreateThread\b|LoadLibrary\w*|"
      r"NtCreate\w+|GetProcAddress|VirtualProtect\w*", 0),
@@ -36,17 +52,39 @@ RULES = (
     (INFO, "runs text as code", r"\bloadstring\b|(?<![\w.:])load\s*\(|\bsetfenv\b|string\.dump", 0),
     (INFO, "calls native code", r"\bffi\.(?:cast|load|cdef)|vtable_bind|create_interface", 0),
 )
+#: Only for scripts that Windows or another program runs, where these are the usual ways to fetch and start malware.
+OTHER_RULES = (
+    (HIGH, "downloads files",
+     r"Net\.WebClient|Download(?:String|File|Data)\b|Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b|Start-BitsTransfer|"
+     r"\bcurl(?:\.exe)?\s|\bwget\s|urlretrieve|XMLHTTP|ADODB\.Stream", re.I),
+    (HIGH, "runs text as code", r"Invoke-Expression|\biex\b|\b(?:exec|eval)\s*\(|\bExecuteGlobal\b|FromBase64String", re.I),
+    (NOTE, "starts programs or commands",
+     r"Start-Process|WScript\.Shell|\bsubprocess\b|\bos\.system\b|child_process|\bstart\s+\"", re.I),
+    (NOTE, "deletes files", r"\bdel\s+/|\brmdir\s+/s|Remove-Item|shutil\.rmtree|\brd\s+/s", re.I),
+)
+OTHER_SCRIPTS = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".hta", ".js", ".jse", ".mjs", ".py", ".pyw", ".sh")
+OTHER_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in OTHER_RULES)
 RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in RULES)
 URL = re.compile(r"(?:https?|wss?)://[^\s'\"\\\]\)<>,;`]{3,200}", re.I)
 _PAIR = re.compile(rb"\\(?:z\s*|.)", re.S)
 _BASE64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
+_HEX = re.compile(rb"(?<![0-9A-Za-z+/])(?:[0-9A-Fa-f]{2}){12,}(?![0-9A-Za-z+/])")
+_JOIN = re.compile(rb"([\"'])\s*\.\.\s*\1")
+_CHAR = re.compile(rb"\bchar\s*\(([\d\s,]{5,})\)")
+_CDEF = re.compile(rb"\bcdef\s*\(?\s*(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\[(=*)\[.*?\]\1\])", re.S)
+# with these a function can be reached without its name standing in the script
+_BY_NAME = re.compile(rb"\bffi\s*\.\s*(?:load|C\s*\[)|GetProcAddress|LoadLibrary|GetModuleHandle")
+_PACKED = re.compile(rb"[^\s\"']{3000,}")
+_CODE = re.compile(rb"\b(?:function|return|local|end)\b")
 
 
 class Report:
     def __init__(self):
         self.hits = {}        # (level, rule) -> Counter of matched text
+        self.off = {}         # the same for code that is switched off (comments)
+        self.declared = {}    # the same for functions that are named but, as far as one can see, never used
         self.urls = []
-        self.text = ""        # everything that could be read, all layers together
+        self.text = ""        # everything that could be read, all layers together, without comments
         self.protectors = []  # unpack.Result objects
         self.blind = []       # why parts of the script could not be checked
 
@@ -58,35 +96,98 @@ class Report:
 
     @property
     def level(self):
-        for level in (HIGH, MEDIUM, INFO):
+        for level in (HIGH, NOTE, MEDIUM, INFO):
             if any(key[0] == level for key in self.hits):
                 return level
         return None
 
 
-def _decoded_base64(source):
+def _text_in(data):
+    """Bytes as text when they are readable, also as UTF-16."""
+    if len(data) > 7 and not any(data[1:40:2]):
+        data = data[::2]
+    if data and sum(32 <= c < 127 or c in (9, 10, 13) for c in data) > 0.93 * len(data):
+        return data.decode("latin-1")
+    return None
+
+
+def _decoded(source):
+    """Text written as base64, as hexadecimal digits, as numbers or in pieces."""
     for match in _BASE64.finditer(source):
         raw = match[0].rstrip(b"=")
         try:
-            data = base64.b64decode(raw[:len(raw) // 4 * 4])
+            yield _text_in(base64.b64decode(raw[:len(raw) // 4 * 4]))
         except (binascii.Error, ValueError):
             continue
-        if data and sum(32 <= c < 127 or c in (9, 10, 13) for c in data) > 0.93 * len(data):
-            yield data.decode("latin-1")
+    for match in _HEX.finditer(source):
+        yield _text_in(bytes.fromhex(match[0].decode()))
+    for match in _CHAR.finditer(source):
+        numbers = [int(n) for n in match[1].split(b",") if n.strip().isdigit()]
+        yield _text_in(bytes(n for n in numbers if n < 256))
+    if _JOIN.search(source):
+        # only the lines that changed, the others are searched anyway
+        yield "\n".join(line.replace(b"\0", b"").decode("utf-8", "replace")
+                        for line in _JOIN.sub(b"\0", source).split(b"\n") if b"\0" in line)
 
 
 def _with_escapes(source):
-    """The part of a script that reads differently once escapes like ``\\104`` are undone."""
+    """The part of a script that reads differently once escapes like ``\104`` are undone."""
     if b"\\z" in source:  # \\z joins lines, so do that before looking at them one by one
         source = _PAIR.sub(lambda m: b"\\z" if m[0][1:2] == b"z" else m[0], source)
     return b"\n".join(line for line in source.split(b"\n") if b"\\" in line)
 
 
-def scan(source):
-    """Check one script, including whatever ``unpack`` can open inside it."""
+def _layers(source):
+    plain = unescape(_with_escapes(source))
+    return [source.decode("utf-8", "replace"), plain.decode("utf-8", "replace"),
+            *filter(None, _decoded(source)), *filter(None, _decoded(plain))]
+
+
+def _find(rules, text):
+    found = {}
+    for level, name, pattern in rules:
+        counter = collections.Counter(m[0] for m in pattern.finditer(text))
+        if counter:
+            found[level, name] = counter
+    return found
+
+
+def _urls(text):
+    """All web addresses. The key in a webhook address is hidden: whoever has it can post there."""
+    return sorted({re.sub(r"(webhooks/\d+/)[\w-]+", r"\1(key hidden)", m[0].rstrip(".")) for m in URL.finditer(text)})
+
+
+def _unknown_packing(code):
+    """Size of the long unreadable data in a script that no unpacker knows, or 0 if it is not much."""
+    if len(_CODE.findall(code[:200_000])) + len(_CODE.findall(code[-200_000:])) < 3:
+        return 0  # settings, not a script
+    size = 0
+    for match in _PACKED.finditer(code):
+        run = match[0]
+        if files.entropy(run[:20_000]) < 3.5:
+            continue  # hexadecimal has 4, long rows of the same thing less
+        if _CODE.search(run) or run.count(b"(") > len(run) // 100:
+            continue  # code without spaces
+        try:
+            start = base64.b64decode(run[:run.find(b"=") if b"=" in run else None][:400])
+        except (binascii.Error, ValueError):
+            start = b""
+        if files.kind(start) in ("png", "font") or start[:3] == b"\xff\xd8\xff" or _text_in(start):
+            continue
+        size += len(run)
+    return size if size > 0.3 * len(code) else 0
+
+
+def scan(source, name=""):
+    """Check one script, including whatever ``unpack`` can open inside it. ``name`` tells the language."""
     report = Report()
-    layers = [source.decode("utf-8", "replace"), unescape(_with_escapes(source)).decode("utf-8", "replace")]
-    layers.extend(_decoded_base64(source))
+    codec = files.utf16(source)
+    if codec:
+        source = source.decode(codec, "replace").encode("utf-8", "replace")
+    other = os.path.splitext(name.lower())[1] in OTHER_SCRIPTS
+    code, comments = (source, b"") if other else split_comments(source)
+    layers = _layers(code)
+    own = len(layers)
     for result in unpack(source):
         report.protectors.append(result)
         layers.append("\n".join(result.texts))
@@ -96,10 +197,29 @@ def scan(source):
                 else "only partly readable"))
     if source[:4] == b"\x1bLua" or source[:3] == b"\x1bLJ":
         report.blind.append("compiled Lua: only its text was searched")
+    elif not report.protectors and not other:
+        size = _unknown_packing(code)
+        if size:
+            report.blind.append(f"{size // 1000} KB of packed data that this tool does not know")
     text = report.text = "\n".join(layers)
-    for level, name, pattern in RULES:
-        counter = collections.Counter(m[0] for m in pattern.finditer(text))
-        if counter:
-            report.hits[level, name] = counter
-    report.urls = sorted({m[0].rstrip(".") for m in URL.finditer(text)})
+    rules = RULES + OTHER_RULES if other else RULES
+    report.hits = _find(rules, text)
+    if comments:
+        report.off = {key: hits for key, hits in _find(rules, "\n".join(_layers(comments))).items()
+                      if key[0] in (HIGH, NOTE) and not set(hits) <= set(report.hits.get(key, ()))}
+    if report.level == HIGH and not report.blind and not _BY_NAME.search(code) and _CDEF.search(code):
+        used = _find(rules, "\n".join(_layers(_CDEF.sub(b" ", code)) + layers[own:]))
+        for key in [k for k in report.hits if k[0] == HIGH and k not in used]:
+            report.declared[key] = report.hits.pop(key)
+    report.urls = _urls(text)
+    return report
+
+
+def scan_program(data):
+    """Search the text inside a program, DLL or shortcut."""
+    report = Report()
+    wide = data.replace(b"\0", b"")  # turns UTF-16 text into plain text
+    report.text = "\n".join(strings(data, 6) + strings(wide, 6))
+    report.hits = {key: hits for key, hits in _find(RULES, report.text).items() if key[0] == HIGH}
+    report.urls = _urls(report.text)
     return report

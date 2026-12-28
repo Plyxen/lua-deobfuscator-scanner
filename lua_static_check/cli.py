@@ -1,4 +1,4 @@
-"""Command line: list, scan, report, show, unpack, pe."""
+"""Command line: check, report, decode, scan, show, list, unpack, pe."""
 import argparse
 import collections
 import os
@@ -33,27 +33,23 @@ def cmd_scan(args):
     done, high, unread = {}, 0, 0
     for entry in files.walk(args.path):
         if entry.problem:
-            unread += 1
-            print(f"\n[NOT CHECKED] {safe(entry.name)}: {safe(entry.problem)}")
+            unread += not entry.same_as
+            print(f"\n[{'COPY' if entry.same_as else 'NOT CHECKED'}] {safe(entry.name)}: {safe(entry.problem)}")
             continue
         sort = files.kind(entry.data)
         if sort in files.ODD and sort in SKIP:
             high += 1
             print(f"\n[HIGH] {safe(entry.name)}\n    is a {sort.lower()}, not a script (see the 'pe' command)")
             continue
-        if sort in ("rar", "7z"):
-            unread += 1
-            print(f"\n[NOT CHECKED] {safe(entry.name)}: unpack this {sort} archive yourself first")
-            continue
         if sort in SKIP or sort == "binary":
             continue
         if entry.sha256 in done:
             continue
         done[entry.sha256] = entry.name
-        found = scanner.scan(entry.data)
+        found = scanner.scan(entry.data, entry.name)
         wanted = {k: v for k, v in found.hits.items() if args.all or k[0] != scanner.INFO}
         urls = found.urls
-        if not (wanted or found.protectors or found.blind or (urls and args.all)):
+        if not (wanted or found.protectors or found.blind or found.off or found.declared or (urls and args.all)):
             continue
         high += found.level == scanner.HIGH
         unread += bool(found.blind)
@@ -61,6 +57,9 @@ def cmd_scan(args):
         for (level, rule), hits in wanted.items():
             listed = ", ".join(f"{safe(t, 60)} x{n}" for t, n in hits.most_common(6))
             print(f"    {level:<6} {rule}: {listed}")
+        for word, group in (("OFF", found.off), ("UNUSED", found.declared)):
+            for (_, rule), hits in group.items():
+                print(f"    {word:<6} {rule}: {', '.join(safe(t, 60) for t in list(hits)[:6])}")
         for result in found.protectors:
             print(f"    PACKED {result.protector} ({result.label}), {len(result.texts)} texts found")
         for reason in dict.fromkeys(found.blind):
@@ -104,17 +103,93 @@ def cmd_show(args):
     return 0
 
 
+def cmd_check(args):
+    checked, skipped = report.check(args.path, args.jobs)
+    fine = (report.FINE, report.SMALL)
+    for item in checked:
+        if item.verdict in fine and not args.all:
+            continue
+        print(f"\n{item.verdict}: {safe(item.name)}")
+        for reason in item.reasons:
+            print(f"    - {reason.replace('`', '')}")
+        for line in item.lines:
+            if item.verdict == report.PROGRAM and line.startswith("- ") or line.startswith("- **Not checked"):
+                print("    " + line.replace("**", "").replace("`", ""))
+    unread = [e for e in skipped if not e.same_as]
+    for entry in unread:
+        print(f"\nNOT CHECKED: {safe(entry.name)}\n    - {safe(entry.problem)}")
+    print()
+    counts = collections.Counter(item.verdict for item in checked)
+    for name in report.VERDICTS:
+        if counts[name]:
+            print(f"{counts[name]:>6}  {name}")
+    if unread:
+        print(f"{len(unread):>6}  NOT CHECKED")
+    if len(skipped) > len(unread):
+        print(f"{len(skipped) - len(unread):>6}  locked, but checked through an identical copy")
+    print("\n'Nothing bad found' is not a guarantee. Use 'report' for the details of every file.")
+    return 1 if counts[report.READ] or counts[report.PROGRAM] else 0
+
+
+def _decode(item):
+    """(short lines for the screen, all lines) about one script; both empty if it is not protected."""
+    name, data = safe(item[0]), item[1]
+    short, lines = [], []
+    for result in unpack(data):
+        if result.protector == "Hidden file":
+            continue
+        amount = "all text" if result.complete else "nearly all text" if result.mostly else "NOT or only partly opened"
+        short.append(f"{name}: {result.protector} ({safe(result.label)}), {amount}, {len(result.texts)} texts")
+        lines += [f"=== {result.protector} ({safe(result.label)}): {amount} ===", *map(safe, result.notes), ""]
+        for number, texts in enumerate(result.functions or [result.texts]):
+            if texts:
+                title = result.names[number] if result.names else f"function {number}" if result.functions else "all"
+                lines += [f"--- {title} ---", *(safe(t, 2000) for t in texts), ""]
+    return short, lines
+
+
+def cmd_decode(args):
+    if args.out and os.path.lexists(args.out):
+        print(f"{args.out} already exists, not overwritten", file=sys.stderr)
+        return 2
+    todo, seen, unread = [], set(), 0
+    for entry in files.walk(args.path):
+        if entry.problem:
+            unread += not entry.same_as
+        elif files.kind(entry.data) not in SKIP and entry.sha256 not in seen:
+            seen.add(entry.sha256)
+            todo.append((entry.name, entry.data))
+    count = 0
+    for (name, _), (short, lines) in zip(todo, report.in_parallel(_decode, todo, args.jobs)):
+        if not short:
+            continue
+        count += 1
+        print("\n".join(short))
+        if not args.out:
+            print("\n" + "\n".join(lines))
+            continue
+        os.makedirs(args.out, exist_ok=True)
+        base = re.sub(r"[^\w.-]+", "_", name.split(" >> ")[-1].replace("\\", "/").split("/")[-1])[-80:]
+        with open(os.path.join(args.out, f"{count:03d}_{base}.txt"), "x",
+                  encoding="utf-8", errors="replace", newline="\n") as handle:
+            handle.write("\n".join([f"Decoded text of {name}",
+                                    "Text only: this is not the source code of the script.", "", *lines]))
+    print(f"\n{count} protected scripts" + (f" decoded into {args.out}" if args.out and count else "")
+          + (f", {unread} files could not be opened (see 'check')" if unread else ""))
+    return 0
+
+
 def cmd_report(args):
     if args.out and os.path.lexists(args.out):
         print(f"{args.out} already exists, not overwritten", file=sys.stderr)
         return 2
-    text, count = report.write(args.path)
+    text, count = report.write(args.path, args.jobs)
     if not args.out:
         print(text)
         return 0
     with open(args.out, "x", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
-    print(f"{count} scripts described in {args.out}")
+    print(f"{count} files described in {args.out}")
     return 0
 
 
@@ -177,11 +252,11 @@ def cmd_pe(args):
     for label, hits in pe.abilities():
         print(f"    {label}: {safe(', '.join(hits))}")
     text = "\n".join(sorted(pe.strings()))
-    for level, rule, pattern in scanner.RULES[:6]:
-        hits = sorted({m[0] for m in pattern.finditer(text)})
+    for level, rule, pattern in scanner.RULES:
+        hits = sorted({m[0] for m in pattern.finditer(text)}) if level == scanner.HIGH else ()
         if hits:
             print(f"    text, {rule}: {safe(', '.join(hits))}")
-    for url in sorted({m[0] for m in scanner.URL.finditer(text)})[:30]:
+    for url in scanner.scan_program(data).urls[:30]:
         print(f"    URL {safe(url)}")
     return 0
 
@@ -189,9 +264,21 @@ def cmd_pe(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lua-static-check",
-        description="Check untrusted Lua scripts without running them.")
+        description="Check untrusted scripts without running them. With only a file or folder it runs 'check'.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("check", help="check everything and show what needs a look (start here)")
+    p.add_argument("path")
+    p.add_argument("--all", action="store_true", help="also name the files where nothing was found")
+    p.add_argument("--jobs", type=int, help="files to check at the same time")
+    p.set_defaults(run=cmd_check)
+
+    p = commands.add_parser("decode", help="write down the text of all protected scripts (Luraph and others)")
+    p.add_argument("path")
+    p.add_argument("-o", "--out", help="new folder for one text file per script")
+    p.add_argument("--jobs", type=int, help="files to decode at the same time")
+    p.set_defaults(run=cmd_decode)
 
     p = commands.add_parser("list", help="list files and what they really are")
     p.add_argument("path")
@@ -212,6 +299,7 @@ def main(argv=None):
     p = commands.add_parser("report", help="explain in plain words what scripts can do")
     p.add_argument("path")
     p.add_argument("-o", "--out", help="new Markdown file to save the report in")
+    p.add_argument("--jobs", type=int, help="files to check at the same time")
     p.set_defaults(run=cmd_report)
 
     p = commands.add_parser("unpack", help="open protected scripts and hidden files")
@@ -227,6 +315,9 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in commands.choices and os.path.exists(argv[0]):
+        argv.insert(0, "check")
     args = parser.parse_args(argv)
     try:
         return args.run(args)

@@ -36,6 +36,34 @@ def literals(source, minimum=0):
             yield match.start(), match.end(), value
 
 
+_TOKEN = re.compile(
+    rb"--\[(=*)\[.*?\]\1\]|--[^\r\n]*|"                                    # comments
+    rb"\"(?:\\z\s*|\\\r\n|\\.|[^\"\\\r\n])*\"|'(?:\\z\s*|\\\r\n|\\.|[^'\\\r\n])*'|"  # quoted strings
+    rb"\[(=*)\[.*?\]\2\]|"                                                # long strings
+    rb"[\"'`]|//|/\*", re.S)                                              # not (plain) Lua
+
+
+def split_comments(source):
+    """Return (code, comments).
+
+    Whenever the text is not clearly plain Lua, all of it counts as code. Otherwise something
+    could be hidden by making working code look like a comment.
+    """
+    if source[:1] == b"#":
+        return source, b""
+    code, comments, last = [], [], 0
+    for match in _TOKEN.finditer(source):
+        token = match[0]
+        if len(token) <= 2 and token in (b'"', b"'", b"`", b"//", b"/*"):
+            return source, b""
+        if token[:2] == b"--":
+            code += (source[last:match.start()], b" ")
+            comments.append(token)
+            last = match.end()
+    code.append(source[last:])
+    return b"".join(code), b"\n".join(comments)
+
+
 def plain_numbers(text):
     """Rewrite hexadecimal numbers as decimal ones, which makes loaders easier to read."""
 

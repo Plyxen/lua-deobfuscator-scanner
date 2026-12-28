@@ -1,42 +1,67 @@
 # lua-static-check
 
-Check Lua scripts from strangers for signs of malware **without running them**.
+Check scripts from strangers for signs of malware **without running them**. It is made for Lua, and
+also looks at PowerShell, batch, VBS, JavaScript and Python files, programs, DLLs and archives.
 
-It lists what is really in a folder, searches the scripts for risky behaviour, opens several
-common Lua protectors far enough to read their text, pulls out files hidden inside scripts, and
-describes Windows DLLs. It is plain Python with no other packages needed.
+It is plain Python with no other packages needed.
 
 ## Use
 
 Needs Python 3.9 or newer. Run it from this folder:
 
 ```
-python -m lua_static_check list   <folder or file>
-python -m lua_static_check scan   <folder or file> [--all]
+python -m lua_static_check <folder or file>
+```
+
+That checks everything and shows only what needs a look. The other commands:
+
+```
 python -m lua_static_check report <folder or file> [-o <new file.md>]
+python -m lua_static_check decode <folder or file> [-o <new folder>]
 python -m lua_static_check show   <folder or file> "<search pattern>"
+python -m lua_static_check scan   <folder or file> [--all]
+python -m lua_static_check list   <folder or file>
 python -m lua_static_check unpack <script> [-o <new folder>]
 python -m lua_static_check pe     <dll or exe>
 ```
 
 | Command | What it does |
 |---|---|
-| `list` | Shows each file's real type, such as a program renamed to `.lua` |
-| `scan` | Finds code that starts programs, downloads files, looks for logins, uses webhooks and so on. Looks inside zips, escaped text, base64 and the protectors below. Ends with code 1 if anything is HIGH |
-| `report` | Explains in plain words what each script can do: links, files, clipboard, programs it starts and so on. For IronBrew2, MoonSec and PSU it also says in which function. It describes the script and never prints its code |
+| `check` | The default. One result per file, worst first, with the reason. Ends with code 1 if something must be read first |
+| `report` | The same with all details in plain words: links, files, clipboard, programs it starts and so on, and in which function of a protected script. It describes a script and never prints its code |
+| `decode` | Writes down the text of every protected script (Luraph and the others below), per function |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
-| `unpack` | Opens protected scripts and saves the text and hidden files. It never overwrites files |
+| `scan` | All findings as a technical list |
+| `list` | Shows each file's real type, such as a program renamed to `.lua` |
+| `unpack` | Opens one script and saves its data, text and hidden files |
 | `pe` | Lists what a DLL or program imports and what that lets it do |
+
+No command overwrites a file.
+
+## The results
+
+| Result | Meaning |
+|---|---|
+| READ IT FIRST | It has something a harmless script rarely needs. Read that code before you use it |
+| PROGRAM, not a script | A program, DLL or shortcut lies between the scripts |
+| Not fully readable | It is packed in a way that could not be opened, so it is **not** checked |
+| Nothing bad found, read the note | Normal enough, but good to know, such as settings loaded from a paste site |
+| Nothing bad found, small parts unread | Nearly all of its text could be read |
+| Nothing bad found | All text was read |
+
+Findings that stand only in comments, or functions that are named but never used, are listed apart and do
+not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is decoded first.
 
 ## What it can open
 
-| Protector | Result |
+| Protector or file | Result |
 |---|---|
 | MoonSec V3 | All text constants |
 | PSU | All text constants |
 | IronBrew2 (`LOL!`) | All text constants in the usual layout, otherwise what can be found |
 | Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
 | Luraph 14 (`LPH)` + base85) | Most text constants, same way |
+| zip, rar, 7z, cab, tar | The files inside, also archives in archives. All but zip need `tar.exe` from Windows 10 or newer, or `bsdtar` |
 | Files hidden as base64 | The file, also when packed with zlib, gzip or the Windows Compression API (that last one only on Windows) |
 
 It does **not** give you the original source code back. For Luraph the text is found by searching,
@@ -45,11 +70,13 @@ number of real files, so other versions of these protectors may not open.
 
 ## Read this before you trust a result
 
-- **No findings does not mean safe.** Code that is still packed cannot be searched. `scan` marks
-  such files with `BLIND`.
+- **No findings does not mean safe.** Code that is still packed cannot be searched. Such files are
+  marked, also when the protector is not known.
 - **A finding does not mean malware.** Many normal scripts use some of the same functions. Use
   `show` and read the code.
-- Password-protected zips, RAR and 7z files are reported as not checked.
+- Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
+- Scripts are never run and archives are read without unpacking them to disk. The only program it starts
+  is `tar`, for archives that are not zips.
 - Extracted files come from an untrusted script. Do not run them.
 
 Do not put other people's scripts in issues or pull requests. Describe the format instead.
