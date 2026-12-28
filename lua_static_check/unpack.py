@@ -13,7 +13,7 @@ import struct
 import sys
 import zlib
 
-from . import files
+from . import bytecode, files, python, scramble
 from .luraph import readable, texts13, texts14
 from .luatext import literals, plain_numbers, printable, strings
 
@@ -534,13 +534,85 @@ def embedded(source):
         sort = files.kind(data)
         if not packed and sort in ("text", "binary"):
             continue
+        if sort in ("LUA BYTECODE", "LUAJIT BYTECODE"):
+            results.append(compiled_lua(data, f", in line {line}"))
+            continue
         texts = [data.decode("utf-8", "replace")] if sort == "text" else strings(data, 6)
         results.append(Result("Hidden file", f"line {line}, {sort}", data, texts, note, complete=True))
     return results
 
 
-UNPACKERS = (luraph, ironbrew2, moonsec, psu, embedded)
+# --- compiled code and simple scramblers -------------------------------------
+
+def _line(source, start):
+    return source.count(b"\n", 0, start) + 1
 
 
-def unpack(source):
-    return [result for unpacker in UNPACKERS for result in unpacker(source)]
+def compiled_lua(data, where=""):
+    try:
+        version, functions = bytecode.read(data)
+    except bytecode.Damaged as error:
+        return Result("Compiled Lua", str(error) + where, data, strings(data),
+                      ["It could not be read as a whole: treat it as NOT checked."])
+    return Result(f"Compiled {version}", f"{len(functions)} functions{where}", data, _flat(functions),
+                  complete=True, functions=functions)
+
+
+def compiled_python(data):
+    try:
+        version, functions, blobs = python.read(data)
+    except python.Damaged as error:
+        return [Result("Compiled Python", str(error), data, strings(data),
+                       ["It could not be read as a whole: treat it as NOT checked."])]
+    names, texts = zip(*functions)
+    results = [Result(f"Compiled Python {version[0]}.{version[1]}", f"{len(functions)} functions", data, _flat(texts),
+                      complete=True, functions=texts, names=names)]
+    inner = list(dict.fromkeys(t for blob in blobs for t in python.layers(blob, version)))
+    if inner:
+        results.append(Result("Packed code", f"{len(inner)} layers", texts=inner, complete=True))
+    if any("pyarmor" in t.lower() or "pytransform" in t.lower() for t in results[0].texts):
+        results.append(Result("PyArmor", "locked Python code", notes=["The script itself is locked: treat it as NOT checked."]))
+    return results
+
+
+_BYTECODE = re.compile(rb"Lua|LJ|\\0?76|\\x4[Cc]|\\u\{0*4[Cc]\}")  # the letter L, plain or escaped
+
+
+def bytecode_inside(source):
+    """Compiled Lua that a script carries in a string and loads itself."""
+    if not _BYTECODE.search(source):
+        return []
+    return [compiled_lua(value, f", in line {_line(source, start)}")
+            for start, _, value in literals(source, 12) if value[:4] == b"\x1bLua" or value[:3] == b"\x1bLJ"]
+
+
+def scrambled(source):
+    results = []
+    found, left = scramble.solve(source)
+    for how, texts in found:
+        results.append(Result("Scrambled text", how, texts=texts, complete=True))
+    if left:
+        results.append(Result("Scrambled text", f"{left} texts with an unknown key",
+                              notes=["These texts could not be read: treat the script as NOT checked."]))
+    return results
+
+
+UNPACKERS = (luraph, ironbrew2, moonsec, psu, embedded, bytecode_inside)
+#: Results that do not say that the script as a whole is packed.
+PARTS = ("Hidden file", "Scrambled text", "Packed code")
+
+
+def unpack(source, name=""):
+    """Open whatever is known in a script. ``name`` tells the language when the script is not Lua."""
+    sort = files.kind(source)
+    if sort in ("LUA BYTECODE", "LUAJIT BYTECODE"):
+        return [compiled_lua(source)]
+    if sort == "PYTHON BYTECODE":
+        return compiled_python(source)
+    if name.lower().endswith((".py", ".pyw")):
+        inner = list(dict.fromkeys(python.source_layers(source)))
+        return [Result("Packed code", f"{len(inner)} layers", texts=inner, complete=True)] if inner else []
+    results = [result for unpacker in UNPACKERS for result in unpacker(source)]
+    if all(r.protector in PARTS for r in results):
+        results += scrambled(source)
+    return results

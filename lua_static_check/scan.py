@@ -7,7 +7,7 @@ import re
 
 from . import files
 from .luatext import split_comments, strings, unescape
-from .unpack import unpack
+from .unpack import PARTS, unpack
 
 #: NOTE findings are normal enough not to be an alarm, but the user should know about them.
 HIGH, NOTE, MEDIUM, INFO = "HIGH", "NOTE", "MEDIUM", "INFO"
@@ -23,7 +23,7 @@ RULES = (
      r"SetWindowsHook\w*|BitBlt|keylog\w*|GetComputerName\w*|GetUserName\w*|GetAdaptersInfo|GetVolumeInformation\w*", 0),
     (HIGH, "looks for logins or wallets",
      r"\bssfn|loginusers|config\.vdf|localstorage|local storage[\\/]|leveldb|Login Data|\bCookies\b|\bwallet|metamask|\bexodus(?:[\\/]|\.wallet)|"
-     r"discord(?:canary|ptb)?[\\/]+(?:local|leveldb)", re.I),
+     r"discord(?:canary|ptb)?[\\/]+(?:local|leveldb)|CryptUnprotectData|[\\/]Local State\b", re.I),
     (HIGH, "can send data to a chat or upload site",
      r"discord(?:app)?\.com/api/(?:v\d+/)?webhooks|api\.telegram\.org|pastebin\.com/api|transfer\.sh|anonfiles|"
      r"\bngrok\b|webhook\.site", re.I),
@@ -35,7 +35,8 @@ RULES = (
     (HIGH, "hides a command",
      r"-enc(?:odedcommand)?\s+[A-Za-z0-9+/=]{16,}|-w(?:indowstyle)?\s+hidden|-ex\w*\s+bypass", re.I),
     (HIGH, "registry or start-up",
-     r"\bReg(?:Open|Set|Create|Query|Delete)(?:Key|Value)\w*|HKEY_\w+|CurrentVersion\\+Run", 0),
+     r"\bReg(?:Open|Set|Create|Query|Delete)(?:Key|Value)\w*|HKEY_\w+|CurrentVersion\\+Run|"
+     r"Programs[\\/]+Startup", 0),
     (NOTE, "loads text from a paste site, which its owner can change at any time",
      r"(?:pastebin\.com|hastebin\.\w+|rentry\.\w+|paste\.ee|ghostbin\.\w+|controlc\.com)/[\w/]+", re.I),
     (NOTE, "runs a saved setting, a file or copied text as code",
@@ -62,6 +63,24 @@ OTHER_RULES = (
      r"Start-Process|WScript\.Shell|\bsubprocess\b|\bos\.system\b|child_process|\bstart\s+\"", re.I),
     (NOTE, "deletes files", r"\bdel\s+/|\brmdir\s+/s|Remove-Item|shutil\.rmtree|\brd\s+/s", re.I),
 )
+#: Only for Python, as source and compiled. In compiled code every name stands on a line of its own.
+PYTHON_RULES = (
+    (HIGH, "reads saved passwords, cookies or tokens",
+     r"\bwin32crypt\b|\bbrowser_?cookie3?\b|\bos_crypt\b|\bencrypted_key\b|(?m:^Local State$)", 0),
+    (HIGH, "can record the screen, the camera or what you type",
+     r"\bpynput\b|\bImageGrab\b|\bVideoCapture\b|\bsounddevice\b|\bpyHook\b|\bkeyboard\.(?:hook|on_press|read_key)", 0),
+    (NOTE, "goes online", r"\brequests\b|\burllib\b|\baiohttp\b|\bhttpx\b|\bsocket\b", 0),
+    (NOTE, "runs text as code", r"(?m:^(?:exec|eval)$)", 0),
+)
+PYTHON_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in PYTHON_RULES)
+#: Names that stand apart in compiled and protected code but belong together.
+PAIRS = tuple(tuple(p.split(".")) for p in (
+    "os.execute", "io.popen", "io.open", "os.remove", "string.dump", "http.get", "http.post", "http.request",
+    "network.get", "network.post", "ffi.load", "ffi.cast", "ffi.cdef"))
+#: What makes a library module inside a program worth reading. Libraries often use the rest for good reasons.
+STRONG = ("can send data to a chat or upload site", "reads saved passwords, cookies or tokens", "looks for logins or wallets",
+          "can record the screen, the camera or what you type", "spies on the user", "hides a command",
+          "turns off protection", "runs downloaded text as code")
 OTHER_SCRIPTS = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".hta", ".js", ".jse", ".mjs", ".py", ".pyw", ".sh")
 OTHER_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in OTHER_RULES)
 RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in RULES)
@@ -172,7 +191,7 @@ def _unknown_packing(code):
             start = base64.b64decode(run[:run.find(b"=") if b"=" in run else None][:400])
         except (binascii.Error, ValueError):
             start = b""
-        if files.kind(start) in ("png", "font") or start[:3] == b"\xff\xd8\xff" or _text_in(start):
+        if files.kind(start) not in ("text", "binary") or start[:3] == b"\xff\xd8\xff" or _text_in(start):
             continue
         size += len(run)
     return size if size > 0.3 * len(code) else 0
@@ -184,26 +203,41 @@ def scan(source, name=""):
     codec = files.utf16(source)
     if codec:
         source = source.decode(codec, "replace").encode("utf-8", "replace")
-    other = os.path.splitext(name.lower())[1] in OTHER_SCRIPTS
-    code, comments = (source, b"") if other else split_comments(source)
-    layers = _layers(code)
+    sort = files.kind(source)
+    ending = os.path.splitext(name.lower())[1]
+    snake = sort == "PYTHON BYTECODE" or ending in (".py", ".pyw")
+    other = snake or ending in OTHER_SCRIPTS
+    opened = unpack(source, name)
+    if sort in ("LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"):
+        code, comments, layers = b"", b"", []
+    else:
+        code, comments = (source, b"") if other else split_comments(source)
+        layers = _layers(code)
     own = len(layers)
-    for result in unpack(source):
+    for result in opened:
         report.protectors.append(result)
         layers.append("\n".join(result.texts))
+        for texts in result.functions:
+            here = set(texts)
+            layers.extend(f"{a}.{b}" for a, b in PAIRS if a in here and b in here)
         if not result.complete:
             report.blind.append(f"{result.protector}: " + (
                 "nearly all of its text was read, but not the order of its steps" if result.mostly
                 else "only partly readable"))
-    if source[:4] == b"\x1bLua" or source[:3] == b"\x1bLJ":
-        report.blind.append("compiled Lua: only its text was searched")
-    elif not report.protectors and not other:
+    if all(r.protector in PARTS for r in report.protectors) and not other:
         size = _unknown_packing(code)
         if size:
             report.blind.append(f"{size // 1000} KB of packed data that this tool does not know")
     text = report.text = "\n".join(layers)
     rules = RULES + OTHER_RULES if other else RULES
+    if snake:
+        rules += PYTHON_RULES
     report.hits = _find(rules, text)
+    if files.MODULE in name:
+        report.hits = {(NOTE if level == HIGH and rule not in STRONG else level, rule): found
+                       for (level, rule), found in report.hits.items()}
+    if snake and any(r.protector == "Packed code" for r in report.protectors):
+        report.hits[HIGH, "hides its own code in packed data"] = collections.Counter(["Packed code"])
     if comments:
         report.off = {key: hits for key, hits in _find(rules, "\n".join(_layers(comments))).items()
                       if key[0] in (HIGH, NOTE) and not set(hits) <= set(report.hits.get(key, ()))}

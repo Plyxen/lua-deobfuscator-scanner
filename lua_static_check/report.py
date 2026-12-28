@@ -4,7 +4,7 @@ import concurrent.futures
 import os
 import re
 
-from . import files, scan as scanner
+from . import files, python, scan as scanner
 from .luatext import safe
 from .pe import PE, NotPE
 
@@ -94,6 +94,30 @@ def reasons(hits, *levels):
     return [f"{rule} ({_some(found, 4)})" for (level, rule), found in hits.items() if level in levels]
 
 
+def _python(data):
+    """Markdown lines about the Python code in a program made with PyInstaller."""
+    try:
+        archive = python.pyinstaller(data)
+    except python.Damaged as error:
+        return [f"- **Not checked:** {error}"]
+    if not archive:
+        return []
+    lines = [f"- **Made from Python** {archive.python[0]}.{archive.python[1]} with PyInstaller: "
+             f"{len(archive.scripts)} own script{'' if len(archive.scripts) == 1 else 's'} (listed apart), "
+             f"{len(archive.modules)} modules. Judge it by its own scripts first."]
+    own = {name.split(".")[0] for name, _ in archive.own_modules()}
+    if own:
+        lines.append(f"- **Modules that are not from Python or a well-known package:** {_some(sorted(own), 30)}")
+    hits = {}
+    for name, body in archive.modules:
+        text = body.decode("latin-1")
+        for level, rule, pattern in scanner.RULES:
+            if rule in ("can send data to a chat or upload site", "looks for logins or wallets") and pattern.search(text):
+                hits.setdefault(rule, []).append(name)
+    lines += [f"- **In its modules,** {rule}: {_some(found, 6)}" for rule, found in hits.items()]
+    return lines
+
+
 def _program(data):
     """Markdown lines about a program, DLL or shortcut."""
     lines = []
@@ -107,6 +131,7 @@ def _program(data):
         packed = [name for name, _, value in image.section_entropy() if value > 7.2]
         if packed:
             lines.append(f"- **Maybe packed or encrypted**, so this list can be incomplete: {_some(packed)}")
+    lines += _python(data)
     found = scanner.scan_program(data)
     lines += [f"- **In its text:** {reason}" for reason in reasons(found.hits, scanner.HIGH)]
     if found.urls:
@@ -133,7 +158,10 @@ def describe(name, data):
     for result in report.protectors:
         opened = "all of its text was opened" if result.complete else \
             "nearly all of its text was opened" if result.mostly else "only partly opened"
-        what = "Hidden file inside" if result.protector == "Hidden file" else f"Packed with {_code(result.protector)}"
+        what = {"Hidden file": "Hidden file inside", "Scrambled text": "Scrambled text",
+                "Packed code": "Packed code inside"}.get(result.protector)
+        what = what or (safe(result.protector) if result.protector.startswith("Compiled")
+                        else f"Packed with {_code(result.protector)}")
         lines.append(f"- **{what}** ({_code(result.label)}): {opened}, "
                      f"{len(result.texts)} text{'' if len(result.texts) == 1 else 's'}")
         if result.protector == "Hidden file" and files.kind(result.data) in PROGRAMS:

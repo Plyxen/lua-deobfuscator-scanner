@@ -13,6 +13,8 @@ import threading
 import zipfile
 import zlib
 
+from . import python
+
 MAX_FILE = 60_000_000      # bytes read from one file
 MAX_ARCHIVE = 500_000_000  # bytes unpacked from one top-level archive
 MAX_DEPTH = 4              # zip inside zip inside zip ...
@@ -36,7 +38,7 @@ MAGIC = (
     (b"OTTO", "font"),
 )
 #: Kinds that deserve a look when they turn up in a folder of scripts.
-ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "LUA BYTECODE", "LUAJIT BYTECODE"}
+ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"}
 #: Kinds that are not read as a script.
 OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar"}
 NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
@@ -48,6 +50,8 @@ def kind(data):
             return name
     if data[257:262] == b"ustar":
         return "tar"
+    if python.version(data):
+        return "PYTHON BYTECODE"
     if utf16(data):
         return "text"
     return "binary" if b"\0" in data[:4000] else "text"
@@ -115,6 +119,38 @@ def _inside_zip(name, data, depth, budget):
             yield Entry(inner, problem=f"cannot unpack: {error}")
             continue
         yield from _expand(inner, content, depth + 1, budget)
+
+
+#: Most modules of one Python program that are checked one by one.
+MAX_MODULES = 300
+#: Stands in the name of such a module.
+MODULE = " >> module "
+#: Files that a program made with PyInstaller can carry along and that are worth a look of their own.
+_CARRIED = (".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".lua", ".py", ".pyc", ".zip", ".rar", ".7z")
+
+
+def _inside_program(name, data, depth, budget):
+    """The scripts in a program made from Python, and a zip that hangs on the end of a program."""
+    try:
+        archive = python.pyinstaller(data)
+    except python.Damaged as error:
+        yield Entry(name, problem=f"{error}: the Python code in it is NOT CHECKED")
+        return
+    if archive:
+        for inner, content in archive.scripts:
+            yield Entry(f"{name} >> {inner}{'.pyc' if python.version(content) else '.py'}", content)
+        for inner, content in archive.files:
+            if inner.lower().endswith(_CARRIED) and os.path.basename(inner) != "base_library.zip":
+                yield from _expand(f"{name} >> {inner}", content, depth + 1, budget)
+        own = archive.own_modules()
+        for inner, content in own[:MAX_MODULES]:
+            yield Entry(f"{name}{MODULE}{inner}{'.pyc' if python.version(content) else '.py'}", content)
+        if len(own) > MAX_MODULES:
+            yield Entry(name, problem=f"{len(own) - MAX_MODULES} more modules in it were only searched for upload addresses and logins, NOT CHECKED one by one")
+        for problem in archive.problems:
+            yield Entry(name, problem=f"{problem}, NOT CHECKED")
+    elif data.rfind(b"PK\5\6", max(0, len(data) - 70_000)) > 0 and zipfile.is_zipfile(io.BytesIO(data)):
+        yield from _inside_zip(name, data, depth, budget)
 
 
 def _tar_program():
@@ -198,6 +234,8 @@ def _expand(name, data, depth, budget):
             yield from (_inside_zip if sort == "zip" else _inside_other)(name, data, depth, budget)
         else:
             yield Entry(name, problem="archives nested too deeply, NOT CHECKED")
+    elif sort in ("WINDOWS PROGRAM", "LINUX PROGRAM") and depth < MAX_DEPTH:
+        yield from _inside_program(name, data, depth, budget)
 
 
 def walk(path):

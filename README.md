@@ -1,7 +1,8 @@
 # lua-static-check
 
-Check scripts from strangers for signs of malware **without running them**. It is made for Lua, and
-also looks at PowerShell, batch, VBS, JavaScript and Python files, programs, DLLs and archives.
+Check scripts from strangers for signs of malware **without running them**. It is made for Lua, plain or
+compiled, and for programs made from Python. It also looks at PowerShell, batch, VBS and JavaScript files,
+other programs, DLLs and archives.
 
 It is plain Python with no other packages needed.
 
@@ -29,7 +30,7 @@ python -m lua_static_check pe     <dll or exe>
 |---|---|
 | `check` | The default. One result per file, worst first, with the reason. Ends with code 1 if something must be read first |
 | `report` | The same with all details in plain words: links, files, clipboard, programs it starts and so on, and in which function of a protected script. It describes a script and never prints its code |
-| `decode` | Writes down the text of every protected script (Luraph and the others below), per function |
+| `decode` | Writes down the text of every protected or compiled script (all kinds listed below), per function |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
 | `scan` | All findings as a technical list |
 | `list` | Shows each file's real type, such as a program renamed to `.lua` |
@@ -61,6 +62,10 @@ not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is
 | IronBrew2 (`LOL!`) | All text constants in the usual layout, otherwise what can be found |
 | Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
 | Luraph 14 (`LPH)` + base85) | Most text constants, same way |
+| Compiled Lua 5.1 to 5.4 and LuaJIT (`.luac`, `.ljbc`) | All text constants and names, also when a script carries it inside |
+| Simple Lua scramblers | Text hidden with one key, a key or password that stands in the script, an own base64 alphabet, reversed text or lists of numbers |
+| Programs made with PyInstaller | The author's scripts and modules inside, each with a result of its own |
+| Compiled Python 2.7 and 3.0 to 3.14 (`.pyc`) | All text constants and names, also in code packed with zlib, lzma, bz2, base64 or `marshal`, layer by layer |
 | zip, rar, 7z, cab, tar | The files inside, also archives in archives. All but zip need `tar.exe` from Windows 10 or newer, or `bsdtar` |
 | Files hidden as base64 | The file, also when packed with zlib, gzip or the Windows Compression API (that last one only on Windows) |
 
@@ -74,6 +79,12 @@ number of real files, so other versions of these protectors may not open.
   marked, also when the protector is not known.
 - **A finding does not mean malware.** Many normal scripts use some of the same functions. Use
   `show` and read the code.
+- Compiled code is read, not turned back into source. A scrambler with a key that is worked out while the script
+  runs stays closed. If many texts look hidden, the file is marked as not checked.
+- Well-known libraries inside a Python program are only searched for upload addresses and logins. PyArmor and
+  Nuitka are not opened.
+- Compiled Lua 5.1, LuaJIT 2.1 and PyInstaller programs were tried on real files. Lua 5.2, 5.3 and 5.4 were only
+  tried on generated ones.
 - Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
 - Scripts are never run and archives are read without unpacking them to disk. The only program it starts
   is `tar`, for archives that are not zips.

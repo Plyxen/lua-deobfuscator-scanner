@@ -135,7 +135,7 @@ def _decode(item):
     """(short lines for the screen, all lines) about one script; both empty if it is not protected."""
     name, data = safe(item[0]), item[1]
     short, lines = [], []
-    for result in unpack(data):
+    for result in unpack(data, item[0]):
         if result.protector == "Hidden file":
             continue
         amount = "all text" if result.complete else "nearly all text" if result.mostly else "NOT or only partly opened"
@@ -196,7 +196,7 @@ def cmd_report(args):
 def cmd_unpack(args):
     with open(args.file, "rb") as handle:
         source = handle.read(files.MAX_FILE)
-    results = unpack(source)
+    results = unpack(source, args.file)
     if not results:
         print("No known protector or hidden file found.")
         return 1
