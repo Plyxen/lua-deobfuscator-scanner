@@ -4,19 +4,20 @@ import concurrent.futures
 import os
 import re
 
-from . import files, python, scan as scanner
+from . import carriers, files, python, scan as scanner
 from .luatext import safe
-from .pe import PE, NotPE
+from .pe import PE, SMALLER, NotPE
 
 # (heading, what it means, names that show it)
 ABILITIES = tuple((name, meaning, re.compile(pattern)) for name, meaning, pattern in (
     ("Starts programs", "can run other programs on the PC",
      r"\b(?:CreateProcess[AW]?|ShellExecute(?:Ex)?[AW]?|WinExec)\b|\bos\.execute\b|\bio\.popen\b|"
+     r"\bjava/lang/(?:Runtime\.exec|ProcessBuilder\.start)\b|"
      r"(?i:\b(?:powershell|cmd\.exe|mshta|rundll32|regsvr32|wscript|cscript|bitsadmin|certutil|schtasks)\b)"),
     ("Goes online", "can download or send data",
      r"\bURLDownloadTo\w+|\bInternet(?:Open|ReadFile)\w*|\bWinHttp\w+|\b(?:urlmon|wininet|winhttp|ws2_32)\b|"
      r"\bgamesense/(?:http|websockets)\b|\bhttp\.(?:get|post|request|put)\b|\bnetwork\.(?:get|post)\b|"
-     r"\bAsyncWebRequest\b|\bwebsockets?\b"),
+     r"\bjava/net/(?:URL|Socket|http/HttpClient)\.|\bAsyncWebRequest\b|\bwebsockets?\b"),
     ("Opens links", "can open pages in the browser",
      r"\bOpenExternalBrowserURL\b|\bSteamOverlayAPI\b|\bopen_?url\b"),
     ("Files", "can read, write or delete files",
@@ -76,7 +77,7 @@ def abilities(text):
 READ, PROGRAM, UNREADABLE, NOTE, SMALL, FINE = VERDICTS = (
     "READ IT FIRST", "PROGRAM, not a script", "Not fully readable", "Nothing bad found, read the note",
     "Nothing bad found, small parts unread", "Nothing bad found")
-PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT")
+PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER")
 
 
 def verdict(report):
@@ -118,15 +119,49 @@ def _python(data):
     return lines
 
 
+def _shortcut(data):
+    try:
+        found = carriers.shortcut(data)
+    except carriers.Damaged as error:
+        return [f"- **Not checked:** damaged shortcut, {error}"]
+    # spaces are a trick to push the real command out of sight
+    command = " ".join(f"{found.get('target', '')} {found.get('arguments', '')}".split())
+    lines = [f"- **Starts:** {_code(command, 600)}"] if command else ["- **Not checked:** it does not say what it starts"]
+    lines += [f"- **Reason to look:** {reason}" for reason in
+              reasons(scanner.shortcut_reasons(command), scanner.HIGH, scanner.NOTE)]
+    if len(found.get("arguments", "")) > 260:
+        lines.append("- **Reason to look:** the command is longer than Windows shows in the properties")
+    return lines
+
+
+def _msi(data):
+    try:
+        steps = list(carriers.Msi(carriers.Ole(data)).steps())
+    except carriers.Damaged as error:
+        return [f"- **Not checked:** {error}"]
+    words = {"program": "Starts while installing", "dll": "Calls a DLL while installing"}
+    grouped = {}
+    for sort, text in steps:
+        grouped.setdefault(words.get(sort, "Runs a script while installing"), []).append(text)
+    return ["- Windows installer. Its files are listed apart."] + \
+        [f"- **{heading}:** {_some(texts, 12)}" for heading, texts in grouped.items()]
+
+
 def _program(data):
-    """Markdown lines about a program, DLL or shortcut."""
-    lines = []
+    """Markdown lines about a program, DLL, shortcut or installer."""
+    sort = files.kind(data)
+    lines = _shortcut(data) if sort == "SHORTCUT" else _msi(data) if sort == "MSI INSTALLER" else []
+    if any(kind == "nsis" for kind, _ in carriers.inside(data)):
+        lines.append("- Installer made with NSIS. Its files are listed apart.")
     try:
         image = PE(data)
     except NotPE:
         pass
     else:
-        lines.append(f"- {image.bits}-bit {'DLL' if image.is_dll else 'program'}")
+        lines.append(f"- {image.bits}-bit {'DLL' if image.is_dll else 'program'}{', made for .NET' if image.is_dotnet() else ''}")
+        for shield in image.protection():
+            lines.append(f"- **Packed with {shield}** to make it smaller. This list can be incomplete." if shield in SMALLER else
+                         f"- **Protected with {shield}**, which hides what the code does: treat it as NOT checked.")
         lines += [f"- **{label.capitalize()}:** {_some(hits)}" for label, hits in image.abilities()]
         packed = [name for name, _, value in image.section_entropy() if value > 7.2]
         if packed:
@@ -145,6 +180,15 @@ def describe(name, data):
         lines = _program(data)
         return PROGRAM, [], [f"## {_code(name, 200)}", "", f"**{PROGRAM}** ({files.kind(data).lower()})", "",
                              *lines, ""], []
+    if files.kind(data) == "OFFICE FILE":
+        try:
+            count = len(carriers.macros(carriers.Ole(data))[0])
+        except carriers.Damaged:
+            count = 0
+        note = [f"has {count} macros, which are listed apart"] if count else []
+        lines = [f"- **Good to know:** {n}" for n in note] or ["- No macros were found in it."]
+        result = NOTE if count else FINE
+        return result, [], [f"## {_code(name, 200)}", "", f"**{result}** (Office file)", "", *lines, ""], note
     report = scanner.scan(data, name)
     found = abilities(report.text)
     why, notes = reasons(report.hits, scanner.HIGH), reasons(report.hits, scanner.NOTE)
@@ -239,7 +283,7 @@ def check(path, jobs=None):
         sort = files.kind(entry.data)
         if sort == "binary" and entry.name.lower().endswith((".lua", ".ljbc", ".luac", *scanner.OTHER_SCRIPTS)):
             skipped.append(files.Entry(entry.name, problem="unknown binary data, NOT CHECKED"))
-        if sort == "binary" or sort in files.NOT_SCRIPTS and sort not in PROGRAMS or entry.sha256 in seen:
+        if sort == "binary" or sort in files.NOT_SCRIPTS and sort not in (*PROGRAMS, "OFFICE FILE") or entry.sha256 in seen:
             continue
         seen.add(entry.sha256)
         todo.append((entry.name, entry.data))

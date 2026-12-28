@@ -2,16 +2,21 @@
 
 Check scripts from strangers for signs of malware **without running them**. It is made for Lua, plain or
 compiled, and for programs made from Python. It also looks at PowerShell, batch, VBS and JavaScript files,
-other programs, DLLs and archives.
+Java programs, Office macros, shortcuts, installers, other programs, DLLs and archives.
 
 It is plain Python with no other packages needed.
 
 ## Use
 
-Needs Python 3.9 or newer. Run it from this folder:
+Needs Python 3.9 or newer.
+
+**Without typing:** drop files or folders on `Drop files here.py`. A window shows the result and can save a full
+report in the folder `out`. This needs Python from python.org, which lets Windows drop files on `.py` files.
+
+**With commands**, from this folder:
 
 ```
-python -m lua_static_check <folder or file>
+python -m lua_static_check <folders or files>
 ```
 
 That checks everything and shows only what needs a look. The other commands:
@@ -44,7 +49,7 @@ No command overwrites a file.
 | Result | Meaning |
 |---|---|
 | READ IT FIRST | It has something a harmless script rarely needs. Read that code before you use it |
-| PROGRAM, not a script | A program, DLL or shortcut lies between the scripts |
+| PROGRAM, not a script | A program, DLL, shortcut or installer lies between the scripts |
 | Not fully readable | It is packed in a way that could not be opened, so it is **not** checked |
 | Nothing bad found, read the note | Normal enough, but good to know, such as settings loaded from a paste site |
 | Nothing bad found, small parts unread | Nearly all of its text could be read |
@@ -61,14 +66,22 @@ not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is
 | PSU | All text constants |
 | IronBrew2 (`LOL!`) | All text constants in the usual layout, otherwise what can be found |
 | Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
-| Luraph 14 (`LPH)` + base85) | Most text constants, same way |
+| Luraph 14 (`LPH)` + base85) | The whole list of text constants when its size can be proven from the script, otherwise most of them |
 | Prometheus, and scripts protected in the same way | All text, also when it is encrypted. In shuffled code, a few texts of 1 to 3 letters can stay unsure. The "Medium" preset of version 0.3 is not opened, but marked as not checked |
 | Compiled Lua 5.1 to 5.4 and LuaJIT (`.luac`, `.ljbc`) | All text constants and names, also when a script carries it inside |
 | Simple Lua scramblers | Text hidden with one key, a key or password that stands in the script, an own base64 alphabet, reversed text or lists of numbers |
 | Programs made with PyInstaller | The author's scripts and modules inside, each with a result of its own |
 | Compiled Python 2.7 and 3.0 to 3.14 (`.pyc`) | All text constants and names, also in code packed with zlib, lzma, bz2, base64 or `marshal`, layer by layer |
-| zip, rar, 7z, cab, tar | The files inside, also archives in archives. All but zip need `tar.exe` from Windows 10 or newer, or `bsdtar` |
+| Java (`.jar`, `.class`) | The texts and used functions of all classes together, and the files inside |
+| Office files | Macros, attached files, and templates loaded from the internet. Excel 4 macros are only marked |
+| Shortcuts (`.lnk`) | The full command, also when it is pushed out of sight with spaces |
+| Installers | MSI: the files, and what it runs while installing. NSIS: the files and texts. Archives in or behind a program: the files. Inno Setup and AutoIt are only marked as not checked |
+| zip, rar, 7z, cab, tar, iso | The files inside, also archives in archives. All but zip and most cabs need `tar.exe` from Windows 10 or newer, or `bsdtar` |
 | Files hidden as base64 | The file, also when packed with zlib, gzip or the Windows Compression API (that last one only on Windows) |
+
+**Only named, not opened:** scripts that say they were protected with WeAreDevs, Synapse Xen, AztupBrew, Boronide,
+77Fuscator, MoonVeil, or an older Luraph or MoonSec. They are marked as not checked. In programs and DLLs the tool names
+VMProtect, Themida, Enigma, UPX and some others, and protections for .NET, because these hide what the code does.
 
 It does **not** give you the original source code back. For Luraph the text is found by searching,
 so a few texts can be missing or wrong. The formats were worked out from a small
@@ -86,6 +99,10 @@ number of real files, so other versions of these protectors may not open.
   Nuitka are not opened.
 - Compiled Lua 5.1, LuaJIT 2.1 and PyInstaller programs were tried on real files. Lua 5.2, 5.3 and 5.4 were only
   tried on generated ones.
+- The names of protectors go by the marks they usually leave. A mark can be removed, and only VMProtect, UPX, Luraph and
+  MoonSec V3 were tried on real files.
+- MSI, NSIS, Java and shortcuts were tried on real, harmless files. Office macros were tried on generated samples and
+  the example in Microsoft's description of the format.
 - Prometheus was tried on generated samples and on the one example in its own documentation.
 - Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
 - Scripts are never run and archives are read without unpacking them to disk. The only program it starts

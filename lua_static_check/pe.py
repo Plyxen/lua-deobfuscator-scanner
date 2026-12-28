@@ -16,6 +16,22 @@ GROUPS = (
 )
 
 
+#: Protections and packers by the names of the parts they add. A name can be changed, so no match proves nothing.
+SECTIONS = (
+    ("VMProtect", r"\.vmp\d"), ("Themida or WinLicense", r"\.themida|\.winlice"), ("Enigma Protector", r"\.enigma\d"),
+    ("UPX", r"UPX\d"), ("ASPack", r"\.aspack|\.adata"), ("MPRESS", r"\.MPRESS\d"), ("PECompact", r"PEC2\w*|pec\d"),
+    ("Petite", r"\.petite"), ("NsPack", r"\.?nsp\d"), ("StarForce", r"\.sforce\d"), ("Yoda's Protector", r"\.yP|\.y0da"),
+)
+#: The same for .NET programs, by names in their data.
+DOTNET = (
+    ("ConfuserEx", rb"ConfusedByAttribute"), (".NET Reactor", rb"\.NET Reactor"), ("SmartAssembly", rb"SmartAssembly\.Attributes"),
+    ("Dotfuscator", rb"DotfuscatorAttribute"), ("Babel", rb"BabelObfuscatorAttribute|BabelAttribute"),
+    ("Eazfuscator", rb"Eazfuscator"),
+)
+#: These only make a file smaller; the others are made to keep people from reading it.
+SMALLER = ("UPX", "ASPack", "MPRESS", "PECompact", "Petite", "NsPack")
+
+
 class NotPE(ValueError):
     pass
 
@@ -96,6 +112,20 @@ class PE:
             hits = sorted({n for n in names if re.match(pattern, n)})
             if hits:
                 yield label, hits
+
+    def is_dotnet(self):
+        """Whether it is made for .NET, whose programs can be read far better than others."""
+        try:
+            return self._u("I", self.directories + 14 * 8)[0] != 0
+        except (struct.error, ValueError):
+            return False
+
+    def protection(self):
+        """Names of the protections and packers that left their name in it."""
+        names = [name for name, pattern in SECTIONS if any(re.fullmatch(pattern, s[0]) for s in self.sections)]
+        if self.is_dotnet():
+            names += [name for name, pattern in DOTNET if re.search(pattern, self.data)]
+        return names
 
     def section_entropy(self):
         return [(name, size, entropy(self.data[raw:raw + size])) for name, _, _, raw, size in self.sections]

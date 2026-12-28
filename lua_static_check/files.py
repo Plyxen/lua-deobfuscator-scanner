@@ -5,6 +5,7 @@ import hashlib
 import io
 import math
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -13,7 +14,7 @@ import threading
 import zipfile
 import zlib
 
-from . import python
+from . import carriers, python
 
 MAX_FILE = 60_000_000      # bytes read from one file
 MAX_ARCHIVE = 500_000_000  # bytes unpacked from one top-level archive
@@ -38,10 +39,11 @@ MAGIC = (
     (b"OTTO", "font"),
 )
 #: Kinds that deserve a look when they turn up in a folder of scripts.
-ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"}
+ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER", "JAVA CLASS", "LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"}
 #: Kinds that are not read as a script.
-OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar"}
-NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT"}
+OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar", "iso"}
+NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER",
+                                "JAVA CLASS", "OFFICE FILE"}
 
 
 def kind(data):
@@ -50,6 +52,12 @@ def kind(data):
             return name
     if data[257:262] == b"ustar":
         return "tar"
+    if data[0x8001:0x8006] == b"CD001":
+        return "iso"
+    if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "MSI INSTALLER" if carriers.MSI_MARK in data else "OFFICE FILE"
+    if carriers.is_class(data):
+        return "JAVA CLASS"
     if python.version(data):
         return "PYTHON BYTECODE"
     if utf16(data):
@@ -101,6 +109,7 @@ def _inside_zip(name, data, depth, budget):
     except (zipfile.BadZipFile, ValueError, OSError) as error:
         yield Entry(name, problem=f"damaged zip: {error}")
         return
+    classes = []
     for info in infos:
         if info.is_dir():
             continue
@@ -118,7 +127,70 @@ def _inside_zip(name, data, depth, budget):
         except Exception as error:  # zipfile raises many different types on bad input
             yield Entry(inner, problem=f"cannot unpack: {error}")
             continue
+        if carriers.is_class(content):
+            classes.append(content)
+            continue
+        if re.search(r"(?:^|/)macrosheets/", info.filename):
+            yield Entry(inner, problem="Excel 4 macros, only searched for known words, NOT CHECKED")
         yield from _expand(inner, content, depth + 1, budget)
+    if classes:
+        yield from _java(name, classes)
+
+
+#: Stands in the name of the text of all Java classes in one place.
+JAVA = " >> all Java code"
+
+
+def _java(name, classes):
+    """One entry for all classes together: every text and every used method on a line of its own."""
+    lines, bad = {}, 0
+    for content in classes:
+        try:
+            texts, calls = carriers.java_class(content)
+        except carriers.Damaged:
+            bad += 1
+            continue
+        lines.update(dict.fromkeys(texts + calls))
+    yield Entry(name + JAVA, "\n".join(lines).encode("utf-8", "replace"))
+    if bad:
+        yield Entry(name, problem=f"{bad} of {len(classes)} Java classes are damaged on purpose or by accident, NOT CHECKED")
+
+
+def _inside_ole(name, data, depth, budget):
+    """Macros and attached files of an Office file; programs, scripts and archives of an MSI."""
+    try:
+        ole = carriers.Ole(data)
+        msi = carriers.Msi(ole) if kind(data) == "MSI INSTALLER" else None
+    except carriers.Damaged as error:
+        yield Entry(name, problem=f"damaged Office or MSI file ({error}), NOT CHECKED")
+        return
+    if msi:
+        for number, (sort, text) in enumerate(msi.steps(), 1):
+            if sort in ("js", "vbs"):
+                yield Entry(f"{name} >> step {number}.{sort}", text.encode("utf-8", "replace"))
+        scripts = {source: sort for sort, source in msi.scripts()}
+        for inner, content in ole.streams:
+            if not inner.startswith("!") and (inner[7:] in scripts or kind(content) not in ("text", "binary")):
+                ending = scripts.get(inner[7:], "")
+                yield from _expand(f"{name} >> {inner}{ending}", content, depth + 1, budget)
+        return
+    macros, bad = carriers.macros(ole)
+    for inner, source in macros:
+        yield Entry(f"{name} >> {inner}.vba", source)
+    if bad:
+        yield Entry(name, problem="macros in it could not be read, NOT CHECKED")
+    if carriers.old_macro_sheets(ole):
+        yield Entry(name, problem="Excel 4 macros, NOT CHECKED")
+    if any(inner == "EncryptedPackage" for inner, _ in ole.streams):
+        yield Entry(name, problem="password protected, NOT CHECKED")
+    for inner, content in ole.streams:
+        if inner == "\1Ole10Native":
+            try:
+                inner, content = carriers.attached(content)
+            except carriers.Damaged as error:
+                yield Entry(name, problem=f"{error}, NOT CHECKED")
+                continue
+            yield from _expand(f"{name} >> {inner}", content, depth + 1, budget)
 
 
 #: Most modules of one Python program that are checked one by one.
@@ -130,7 +202,19 @@ _CARRIED = (".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".lua
 
 
 def _inside_program(name, data, depth, budget):
-    """The scripts in a program made from Python, and a zip that hangs on the end of a program."""
+    """What a program carries: files of an installer, archives and the scripts of a program made from Python."""
+    for sort, found in carriers.inside(data):
+        if sort == "unread":
+            yield Entry(name, problem=f"{found}: what is in it is NOT CHECKED")
+        elif sort == "archive":
+            yield from _expand(f"{name} >> archive in it", found, depth + 1, budget)
+        else:
+            for inner, content in found.files(budget[0]):
+                if content is None or len(content) > min(MAX_FILE, budget[0]):
+                    yield Entry(f"{name} >> {inner}", problem="cannot unpack or too large, NOT CHECKED")
+                    continue
+                budget[0] -= len(content)
+                yield from _expand(f"{name} >> {inner}", content, depth + 1, budget)
     try:
         archive = python.pyinstaller(data)
     except python.Damaged as error:
@@ -180,6 +264,16 @@ def _run_tar(arguments, limit):
 
 def _inside_other(name, data, depth, budget):
     """Files inside a rar, 7z and so on. They are read from a stream and never written to disk."""
+    if kind(data) == "cab":
+        try:
+            found = carriers.cab(data, budget[0])
+        except ValueError:
+            pass  # the other reader knows more ways of packing
+        else:
+            for inner, content in found:
+                budget[0] -= len(content)
+                yield from _expand(f"{name} >> {inner}", content, depth + 1, budget)
+            return
     if not _tar_program():
         yield Entry(name, problem="this archive type cannot be opened here, NOT CHECKED")
         return
@@ -236,6 +330,10 @@ def _expand(name, data, depth, budget):
             yield Entry(name, problem="archives nested too deeply, NOT CHECKED")
     elif sort in ("WINDOWS PROGRAM", "LINUX PROGRAM") and depth < MAX_DEPTH:
         yield from _inside_program(name, data, depth, budget)
+    elif sort in ("MSI INSTALLER", "OFFICE FILE") and depth < MAX_DEPTH:
+        yield from _inside_ole(name, data, depth, budget)
+    elif sort == "JAVA CLASS":
+        yield from _java(name, [data])
 
 
 def walk(path):

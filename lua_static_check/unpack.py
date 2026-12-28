@@ -213,6 +213,16 @@ _ABOUT = ("The script's own text was opened, but not the order of its steps. "
 _VERSION = re.compile(rb"Luraph\s+(?:Obfuscator\s+)?v?(\d+(?:\.\d+)*)", re.I)
 
 
+def _whole_luraph14(version, data, whole, loader):
+    texts = _decoded(t for t in whole if t and readable(t))
+    other = [t for t in whole if t and not readable(t)]
+    long = sum(len(t) >= 12 for t in other)
+    notes = [f"The whole list of {len(whole)} texts was read; the script itself says how long the list is."]
+    if other:
+        notes.append(f"{len(other)} of them are data and not text, {long} of those longer than 11 bytes.")
+    return Result("Luraph 14", "base85 container" + version, data, texts, notes, loader, complete=not long, mostly=True)
+
+
 def _luraph_result(protector, label, data, own, main, note, loader):
     """``own`` and ``main`` are lists of functions, each a list of raw texts."""
     parts = [("the protector itself", [t for f in own for t in f])] if own else []
@@ -234,7 +244,11 @@ def luraph(source):
         body = value[4:]
         if value[3:4] == b")":
             data = base85(body)
-            main = texts14(data)
+            offsets = {int(n) for n in re.findall(r"-\s*\(?\s*(\d{3,7})\b", loader)}
+            main, whole = texts14(data, offsets)
+            if whole:
+                results.append(_whole_luraph14(version, data, whole, loader))
+                continue
             results.append(_luraph_result(
                 "Luraph 14", "base85 container" + version, data, (), main,
                 _ABOUT if main else "Container opened, but its text is NOT readable here.", loader))
@@ -611,6 +625,31 @@ def prometheus_texts(source):
     return [Result("Prometheus", label, texts=texts, notes=["Its text could not be decoded: treat it as NOT checked."])]
 
 
+#: Protectors that write their name into the script. Most of them cannot be opened here.
+_NAMES = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
+    ("WeAreDevs", rb"wearedevs\.net"), ("Synapse Xen", rb"synapse\s?xen"), ("AztupBrew", rb"aztup\s?brew"),
+    ("Boronide", rb"\bboronide\b"), ("77Fuscator", rb"\b77\s?fuscator\b"), ("MoonSec", rb"\bmoonsec\b"),
+    ("Luraph", rb"\bluraph\b"), ("IronBrew", rb"\biron\s?brew"), ("PSU", rb"\bPSU\b.{0,30}obfuscat|perth\s?security"),
+    ("MoonVeil", rb"\bmoonveil\b"), ("Hercules", rb"\bhercules\b.{0,30}obfuscat"),
+    ("LuaObfuscator.com", rb"\bluaobfuscator\.com\b"), ("Prometheus", rb"\bprometheus\b.{0,30}obfuscat"),
+))
+_SAYS = re.compile(rb"\b(?:obfuscated|protected|encrypted|secured)\s+(?:with|by|using)\s+([\w .-]{2,40})", re.I)
+
+
+def says(source):
+    """The protector that a packed script names at its start, or None."""
+    if max(map(len, source.split(b"\n"))) < 1500:
+        return None  # not packed, it only talks about it
+    start = source[:600]
+    for name, pattern in _NAMES:
+        if pattern.search(start):
+            return name
+    if b"SynapseXen_" in source:
+        return "Synapse Xen"
+    match = _SAYS.search(start)
+    return match[1].decode("latin-1").strip() if match else None
+
+
 UNPACKERS = (luraph, ironbrew2, moonsec, psu, prometheus_texts, embedded, bytecode_inside)
 #: Results that do not say that the script as a whole is packed.
 PARTS = ("Hidden file", "Scrambled text", "Packed code")
@@ -623,10 +662,18 @@ def unpack(source, name=""):
         return [compiled_lua(source)]
     if sort == "PYTHON BYTECODE":
         return compiled_python(source)
+    if name.endswith(files.JAVA):
+        return []
     if name.lower().endswith((".py", ".pyw")):
         inner = list(dict.fromkeys(python.source_layers(source)))
         return [Result("Packed code", f"{len(inner)} layers", texts=inner, complete=True)] if inner else []
     results = [result for unpacker in UNPACKERS for result in unpacker(source)]
+    named = says(source)
     if all(r.protector in PARTS for r in results):
         results += scrambled(source)
+        if named:
+            results.append(Result(named, "known by its name only", notes=[
+                "This protector, or this version of it, cannot be opened here: treat the script as NOT checked."]))
+    elif named and [r.protector for r in results if r.protector not in PARTS] == ["Prometheus"] != [named]:
+        next(r for r in results if r.protector == "Prometheus").label += f", says it is {named}"
     return results

@@ -104,7 +104,16 @@ def cmd_show(args):
 
 
 def cmd_check(args):
-    checked, skipped = report.check(args.path, args.jobs)
+    worst = 0
+    for path in args.path:
+        if len(args.path) > 1:
+            print(f"\n===== {safe(path)} =====")
+        worst = max(worst, _check(path, args))
+    return worst
+
+
+def _check(path, args):
+    checked, skipped = report.check(path, args.jobs)
     fine = (report.FINE, report.SMALL)
     for item in checked:
         if item.verdict in fine and not args.all:
@@ -241,6 +250,8 @@ def cmd_pe(args):
     for name, size, value in pe.section_entropy():
         print(f"    section {safe(name):<9} {size:>9} bytes, entropy {value:.1f}"
               f"{'  <-- packed or encrypted?' if value > 7.2 else ''}")
+    for shield in pe.protection():
+        print(f"    packed or protected with {shield}: what it really does is hidden")
     if pe.writable_code:
         print(f"    writable code in: {safe(', '.join(pe.writable_code))}")
     if pe.extra:
@@ -261,6 +272,31 @@ def cmd_pe(args):
     return 0
 
 
+def dropped(paths, folder, ask=input):
+    """For files that were dropped on an icon: check them, keep the window open, save a report if wanted."""
+    if not paths:
+        print("Drop scripts, archives, programs or folders on this file to check them. Nothing in them is run.")
+        paths = [ask("Or paste the path of one here and press Enter: ").strip().strip('"')]
+    paths = [path for path in paths if path]
+    print("Checking, this can take a minute ...", flush=True)
+    try:
+        code = main(["check", "--", *paths]) if paths else 0
+    except Exception as error:  # the window would close before anyone could read it
+        print(f"This went wrong, so treat it as NOT CHECKED: {type(error).__name__}: {safe(str(error))}")
+        code = 2
+    answer = ask("\nPress Enter to close, or type r and press Enter to save a full report: ")
+    if paths and answer.strip().lower() == "r":
+        os.makedirs(folder, exist_ok=True)
+        for path in paths:
+            base = re.sub(r"[^\w.-]+", "_", os.path.basename(os.path.normpath(path)))[:60]
+            number = 1
+            while os.path.lexists(target := os.path.join(folder, f"{base}-{number}.md")):
+                number += 1
+            main(["report", "-o", target, "--", path])
+        ask("Press Enter to close: ")
+    return code
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lua-static-check",
@@ -269,7 +305,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
 
     p = commands.add_parser("check", help="check everything and show what needs a look (start here)")
-    p.add_argument("path")
+    p.add_argument("path", nargs="+")
     p.add_argument("--all", action="store_true", help="also name the files where nothing was found")
     p.add_argument("--jobs", type=int, help="files to check at the same time")
     p.set_defaults(run=cmd_check)

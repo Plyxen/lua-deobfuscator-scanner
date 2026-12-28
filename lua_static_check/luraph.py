@@ -372,10 +372,11 @@ def _varint(data, pos):
     return 0, pos
 
 
-def texts14(data):
-    """The strings of a Luraph 14 file: marker, size in 7-bit steps, text. Per function.
+def texts14(data, offsets=()):
+    """The strings of a Luraph 14 file: marker, size in 7-bit steps, text.
 
-    None if they cannot be read.
+    Returns (texts per place, whole list of texts); each is None if it cannot be read. ``offsets`` are the
+    numbers that the script subtracts somewhere, one of which belongs to the size of the list.
     """
     def record(pos):
         size, start = _varint(data, pos + 1)
@@ -405,7 +406,10 @@ def texts14(data):
             good = sum(readable(key.own(s)) for s in samples) if score > -2 else 0
             if good >= 0.5 * len(samples) and good > max(best[0], 9):
                 best = good, marker, key
-    return _all14(data, best[1], record, best[2]) if best[0] else None
+    if not best[0]:
+        return None, None
+    found = _all14(data, best[1], record, best[2])
+    return _by_function(found), _list14(data, best[1], record, best[2], found, offsets) if found else None
 
 
 def _all14(data, marker, record, key):
@@ -419,4 +423,60 @@ def _all14(data, marker, record, key):
             pos = last = end
         else:
             pos += 1
-    return _by_function(found)
+    return found
+
+
+def _list14(data, marker, record, key, found, offsets):
+    """The whole list of constants, or None.
+
+    It starts with the number of its items, plus a fixed number that stands in the script. When exactly that
+    many items follow and nearly all texts found before are among them, then nothing is missing.
+    An item is a kind and its value: a text, a number of 8 bytes, or something short like true and false.
+    """
+    # numbers stand between the texts, which shows what kinds they have
+    kinds = collections.Counter(data[a[1]] for a, b in zip(found, found[1:]) if b[0] - a[1] == 9)
+    known = {kind: 9 for kind, n in kinds.items() if n >= 3 and kind != marker}
+
+    def step(pos):
+        if pos < len(data):
+            if data[pos] == marker:
+                return record(pos)[1] or (pos + 2 if data[pos + 1:pos + 2] == b"\0" else 0)
+            if data[pos] in known:
+                return pos + known[data[pos]]
+        return 0
+
+    def follows(pos, most):
+        for _ in range(most):
+            pos = step(pos)
+            if not pos:
+                return False
+        return True
+
+    places, tries = {pos for pos, *_ in found}, 0
+    for at in range(max(0, found[0][0] - 3000), found[0][0]):
+        value, start = _varint(data, at)
+        for offset in offsets:
+            count = value - offset
+            if not len(found) <= count <= len(data) // 2:
+                continue
+            for first in (start, start + 1, start + 2):
+                if not follows(first, 1):
+                    continue
+                tries += 1
+                if tries > 2000:
+                    return None
+                pos, texts, hits = first, [], 0
+                for left in range(count - 1, -1, -1):
+                    end = step(pos)
+                    if not end:
+                        end = next((pos + n for n in (1, 2, 5, 9) if follows(pos + n, min(left, 2))), 0)
+                    if not end or end > len(data):
+                        break
+                    if data[pos] == marker:
+                        texts.append(key.own(data[slice(*record(pos))]))
+                        hits += pos in places
+                    pos = end
+                else:
+                    if hits >= 0.95 * len(places):
+                        return texts
+    return None

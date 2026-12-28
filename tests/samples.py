@@ -46,7 +46,7 @@ SCRIPT = ["set_event_callback", "get_local_player", "Anti-aim builder", "readfil
 
 def _second(text, seed, a=69, c=19, mixed=7):
     out, key = bytearray([seed]), seed
-    for v in text.encode():
+    for v in text.encode() if isinstance(text, str) else text:
         key = (a * key + c) & 255
         out.append(v ^ key ^ mixed)
     return bytes(out)
@@ -74,16 +74,32 @@ def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8):
     return f"local d,k=\"LPH]{hex_rle(bytes(data), 'H')}\",0;while true do k=(a*k+0x13)%256;end".encode()
 
 
-def luraph14(texts=None):
-    """Without texts: only noise, as in a version that is not known."""
+def luraph14(texts=None, listed=None, data_items=()):
+    """Without texts: only noise, as in a version that is not known.
+
+    ``listed``: a whole list with other items between the texts, and this number added to its size.
+    """
     noise = random.Random(6)
-    data = b""
-    for text in texts or ():
+    data, items = b"", 0
+    for text in [*(texts or ()), *data_items]:
         body = _second(text, noise.randrange(256), 153, 159, 206)
         size = bytes([len(body) & 127 | 128, len(body) >> 7]) if len(body) > 127 else bytes([len(body)])
         data += b"\x78" + size + body
+        items += 1
+        if listed and noise.random() < 0.5:
+            items += 1
+            data += b"\x77" + bytes(noise.randrange(256) for _ in range(8))
+            if noise.random() < 0.2:
+                items += 1
+                data += noise.choice((b"\x3d\1", b"\xd6"))
     data += bytes(noise.randrange(256) for _ in range(1000))
-    return f"return({quoted('LPH)' + base85(data))})".encode()
+    start = ""
+    if listed:
+        count = items + listed
+        head = bytes([count & 127 | 128, count >> 7 & 127 | 128, count >> 14])
+        data = bytes(noise.randrange(256) for _ in range(300)) + head + b"\x2a" + data
+        start = f"local s=M()-({listed});"
+    return f"{start}return({quoted('LPH)' + base85(data))})".encode()
 
 
 def ironbrew2(texts, key=0, whole=True):
@@ -431,3 +447,148 @@ def prometheus(texts, encoding="mixed", encrypt=True, sums=True, mixed_order=Fal
     else:
         code += " ".join(part for item in uses for part in item)
     return (code + " end)(...)").encode()
+
+
+# --- other things malware travels in ---
+
+def shortcut(target, arguments):
+    """A .lnk with a target and arguments."""
+    info = struct.pack("<7I", 0, 28, 1, 0, 28, 0, 29 + len(target)) + target.encode() + b"\0\0"
+    info = struct.pack("<I", len(info)) + info[4:]
+    return struct.pack("<I", 76) + b"\1\x14\2" + bytes(13) + struct.pack("<I", 2 | 32 | 128) + bytes(52) + info + \
+        struct.pack("<H", len(arguments)) + arguments.encode("utf-16-le") + bytes(4)
+
+
+def java_class(texts, calls):
+    """A class with only a list of constants."""
+    out, number = b"", 1
+
+    def add(data):
+        nonlocal out, number
+        out += data
+        number += 1
+        return number - 1
+
+    def text(value):
+        raw = value.encode()
+        return add(b"\1" + struct.pack(">H", len(raw)) + raw)
+
+    add(b"\5" + bytes(8))  # a long number takes two places
+    number += 1
+    for value in texts:
+        add(b"\x08" + struct.pack(">H", text(value)))
+    for owner, name in calls:
+        home = add(b"\7" + struct.pack(">H", text(owner)))
+        what = add(b"\x0c" + struct.pack(">HH", text(name), text("()V")))
+        add(b"\x0a" + struct.pack(">HH", home, what))
+    return b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 61, number) + out + bytes(20)
+
+
+def ole(streams):
+    """An OLE file with these (name, data); small ones share one place, as in real files."""
+    small, small_fat, sectors, fat, entries = b"", [], [], [0xFFFFFFFD], []
+
+    def put(data):
+        first = len(fat)
+        parts = [data[i:i + 512].ljust(512, b"\0") for i in range(0, len(data), 512)]
+        sectors.extend(parts)
+        fat.extend([*range(first + 1, first + len(parts)), 0xFFFFFFFE])
+        return first
+
+    def entry(name, sort, start, size):
+        raw = name.encode("utf-16-le")
+        return raw.ljust(64, b"\0") + struct.pack("<HBB", len(raw) + 2, sort, 1) + b"\xff" * 12 + bytes(36) + \
+            struct.pack("<IQ", start, size)
+
+    for name, data in streams:
+        if len(data) >= 4096:
+            entries.append(entry(name, 2, put(data), len(data)))
+            continue
+        first, count = len(small_fat), max(1, -(-len(data) // 64))
+        small_fat.extend([*range(first + 1, first + count), 0xFFFFFFFE])
+        small += data.ljust(count * 64, b"\0")
+        entries.append(entry(name, 2, first, len(data)))
+    root = entry("Root Entry", 5, put(small) if small else 0xFFFFFFFE, len(small))
+    table = put(struct.pack(f"<{len(small_fat)}I", *small_fat).ljust(512, b"\xff")) if small_fat else 0xFFFFFFFE
+    directory = put(root + b"".join(entries))
+    head = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(16) + struct.pack("<HHHHH", 62, 3, 0xFFFE, 9, 6) + bytes(10)
+    head += struct.pack("<8I", 1, directory, 0, 4096, table, 1, 0xFFFFFFFE, 0) + struct.pack("<I", 0) + b"\xff" * 432
+    return head + struct.pack(f"<{len(fat)}I", *fat).ljust(512, b"\xff") + b"".join(sectors)
+
+
+def macro(source):
+    """Macro source, packed without looking for repeats."""
+    source = b"Attribut" + source
+    body = b""
+    for i in range(0, len(source), 8):
+        body += b"\0" + source[i:i + 8]
+    return bytes(50) + b"\1" + struct.pack("<H", 0xB000 | len(body) - 1) + body
+
+
+def msi(actions, files=()):
+    """An MSI with these (type, source, target) steps."""
+    from lua_static_check.carriers import _packed_name
+    texts, number = ["CustomAction"], {"CustomAction": 1}
+
+    def place(value):
+        if not value:
+            return 0
+        if value not in number:
+            texts.append(value)
+            number[value] = len(texts)
+        return number[value]
+
+    names = [place(f"action{i}") for i in range(len(actions))]
+    rows = [(n, kind | 0x8000, place(source), place(target)) for n, (kind, source, target) in zip(names, actions)]
+    table = b"".join(struct.pack(f"<{len(rows)}H", *column) for column in zip(*rows))
+    columns = struct.pack("<4H", 1, 1, 1, 1) + bytes(24)
+    pool = struct.pack("<I", 1252) + b"".join(struct.pack("<HH", len(t.encode()), 1) for t in texts)
+    streams = [("_StringPool", pool), ("_StringData", "".join(texts).encode()), ("_Columns", columns), ("CustomAction", table)]
+    return ole([(_packed_name(n), d) for n, d in streams] + [(_packed_name(n)[1:], d) for n, d in files])
+
+
+def nsis(files, texts, solid=True):
+    """An installer made with NSIS, on the end of a DLL."""
+    import lzma
+    import zlib
+
+    def pack(data):
+        if not solid:
+            packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+            data = packer.compress(data) + packer.flush()
+            return struct.pack("<I", len(data) | 1 << 31) + data
+        filters = [{"id": lzma.FILTER_LZMA1, "dict_size": 1 << 23, "lc": 3, "lp": 0, "pb": 2}]
+        return b"\x5d\0\0\x80\0" + lzma.compress(data, lzma.FORMAT_RAW, filters=filters)
+
+    table, places, entries, body = "\0", {}, b"", b""
+    for text in [*(name for name, _ in files), *texts]:
+        places[text] = len(table)
+        table += text + "\0"
+    for name, data in files:
+        entries += struct.pack("<7I", 20, 0, places[name], len(body), 0, 0, 0)
+        body += struct.pack("<I", len(data)) + data if solid else pack(data)
+    blocks = [0, 0, 0, 0, 68, len(files), 68 + len(entries), 0] + [0] * 8
+    header = struct.pack("<17I", 0, *blocks) + entries + table.encode("utf-16-le")
+    packed = pack(struct.pack("<I", len(header)) + header + body) if solid else pack(header) + body
+    program = dll({"KERNEL32.dll": ["Sleep"]})
+    return program + struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + \
+        struct.pack("<II", len(header), len(packed) + 28) + packed
+
+
+def cab(files, block=32768):
+    """A cab whose blocks build on each other (MSZIP)."""
+    import zlib
+    whole, blocks, last = b"".join(d for _, d in files), b"", b""
+    parts = [whole[i:i + block] for i in range(0, len(whole), block)]
+    for part in parts:
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15, zdict=last) if last else zlib.compressobj(9, zlib.DEFLATED, -15)
+        data = b"CK" + packer.compress(part) + packer.flush()
+        blocks += struct.pack("<IHH", 0, len(data), len(part)) + data
+        last = part
+    names, at = b"", 0
+    for name, data in files:
+        names += struct.pack("<IIHHHH", len(data), at, 0, 0, 0, 32) + name.encode() + b"\0"
+        at += len(data)
+    size = 44 + len(names) + len(blocks)
+    return b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, size, 0, 44, 0, 3, 1, 1, len(files), 0, 1, 0) + \
+        struct.pack("<IHH", 44 + len(names), len(parts), 1) + names + blocks

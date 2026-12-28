@@ -5,7 +5,7 @@ import collections
 import os
 import re
 
-from . import files
+from . import carriers, files
 from .luatext import split_comments, strings, unescape
 from .unpack import PARTS, unpack
 
@@ -57,8 +57,8 @@ RULES = (
 OTHER_RULES = (
     (HIGH, "downloads files",
      r"Net\.WebClient|Download(?:String|File|Data)\b|Invoke-WebRequest|Invoke-RestMethod|\biwr\b|\birm\b|Start-BitsTransfer|"
-     r"\bcurl(?:\.exe)?\s|\bwget\s|urlretrieve|XMLHTTP|ADODB\.Stream", re.I),
-    (HIGH, "runs text as code", r"Invoke-Expression|\biex\b|\b(?:exec|eval)\s*\(|\bExecuteGlobal\b|FromBase64String", re.I),
+     r"\bcurl(?:\.exe)?\s|\bwget\s|urlretrieve|XMLHTTP(?!Request)|ADODB\.Stream", re.I),
+    (HIGH, "runs text as code", r"Invoke-Expression|\biex\b|(?<![.\w])(?:exec|eval)\s*\(|\bExecuteGlobal\b|FromBase64String", re.I),
     (NOTE, "starts programs or commands",
      r"Start-Process|WScript\.Shell|\bsubprocess\b|\bos\.system\b|child_process|\bstart\s+\"", re.I),
     (NOTE, "deletes files", r"\bdel\s+/|\brmdir\s+/s|Remove-Item|shutil\.rmtree|\brd\s+/s", re.I),
@@ -81,9 +81,36 @@ PAIRS = tuple(tuple(p.split(".")) for p in (
 STRONG = ("can send data to a chat or upload site", "reads saved passwords, cookies or tokens", "looks for logins or wallets",
           "can record the screen, the camera or what you type", "spies on the user", "hides a command",
           "turns off protection", "runs downloaded text as code")
-OTHER_SCRIPTS = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".hta", ".js", ".jse", ".mjs", ".py", ".pyw", ".sh")
+#: Only for the texts of Java programs.
+JAVA_RULES = (
+    (HIGH, "can record the screen, the camera or what you type",
+     r"java/awt/Robot\.createScreenCapture|\bjnativehook\b|com/github/sarxos/webcam", 0),
+    (HIGH, "reads saved passwords, cookies or tokens", r"[cC]ryptUnprotectData|\bencrypted_key\b", 0),
+    (HIGH, "reads the login of a game launcher", r"\blauncher_accounts\w*|\blauncher_profiles\.json|\bfunc_148254_d\b", 0),
+    (NOTE, "starts programs or commands", r"java/lang/Runtime\.exec|java/lang/ProcessBuilder\.start", 0),
+    (NOTE, "loads more code while it runs", r"java/net/URLClassLoader\.<init>|java/lang/ClassLoader\.defineClass", 0),
+    (NOTE, "goes online", r"java/net/(?:URL\.open\w+|Socket\.<init>|http/HttpClient\.\w+)", 0),
+)
+#: Only for macros in Office files.
+MACRO_RULES = (
+    (HIGH, "starts programs", r"\bShell\s*\(|WScript\.Shell|Shell\.Application|Win32_Process\b", re.I),
+    (HIGH, "calls Windows directly", r"\bDeclare\s+(?:PtrSafe\s+)?(?:Function|Sub)\s+\w+\s+Lib\b", re.I),
+    (NOTE, "runs by itself when the file is opened",
+     r"\bAuto_?(?:Open|Exec|Close)\b|\b(?:Document|Workbook)_(?:Open|Activate|BeforeClose|Close)\b", re.I),
+)
+#: Only for the parts of newer Office files.
+DOCUMENT_RULES = (
+    (HIGH, "loads a part of the document from elsewhere",
+     r"<Relationship(?=[^>]*TargetMode=[\"']External)(?=[^>]*(?:attachedTemplate|oleObject|/frame|subDocument))[^>]*>", re.I),
+    (HIGH, "starts programs", r"\bDDEAUTO\b|\bDDE\s+[\"\\]", 0),
+)
+OTHER_SCRIPTS = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".hta", ".js", ".jse", ".mjs", ".py", ".pyw", ".sh", ".vba")
 OTHER_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in OTHER_RULES)
 RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in RULES)
+JAVA_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in JAVA_RULES)
+MACRO_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in MACRO_RULES)
+DOCUMENT_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in DOCUMENT_RULES)
+_DOCUMENT = re.compile(r"(?:^|[ /])(?:word|xl|ppt|_rels)/[^>]*\.(?:rels|xml)$")
 URL = re.compile(r"(?:https?|wss?)://[^\s'\"\\\]\)<>,;`]{3,200}", re.I)
 _PAIR = re.compile(rb"\\(?:z\s*|.)", re.S)
 _BASE64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
@@ -206,7 +233,9 @@ def scan(source, name=""):
     sort = files.kind(source)
     ending = os.path.splitext(name.lower())[1]
     snake = sort == "PYTHON BYTECODE" or ending in (".py", ".pyw")
-    other = snake or ending in OTHER_SCRIPTS
+    java = name.endswith(files.JAVA)
+    document = bool(_DOCUMENT.search(name))
+    other = snake or java or document or ending in OTHER_SCRIPTS
     opened = unpack(source, name)
     if sort in ("LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"):
         code, comments, layers = b"", b"", []
@@ -229,10 +258,20 @@ def scan(source, name=""):
         if size:
             report.blind.append(f"{size // 1000} KB of packed data that this tool does not know")
     text = report.text = "\n".join(layers)
-    rules = RULES + OTHER_RULES if other else RULES
+    rules = RULES + JAVA_RULES if java else RULES + DOCUMENT_RULES if document else \
+        RULES + OTHER_RULES if other else RULES
+    if ending == ".vba":
+        rules += MACRO_RULES
     if snake:
         rules += PYTHON_RULES
     report.hits = _find(rules, text)
+    if java or ending in (".js", ".mjs"):
+        # everyday names there: the storage of a web page, and Java's own way to spell a function
+        for key in list(report.hits):
+            for word in [w for w in report.hits[key] if w in ("localStorage", "LocalStorage", "createProcess")]:
+                del report.hits[key][word]
+            if not report.hits[key]:
+                del report.hits[key]
     if files.MODULE in name:
         report.hits = {(NOTE if level == HIGH and rule not in STRONG else level, rule): found
                        for (level, rule), found in report.hits.items()}
@@ -249,11 +288,21 @@ def scan(source, name=""):
     return report
 
 
+def _packed_texts(data):
+    """Texts of an installer that do not stand openly in the file."""
+    return [text for sort, found in carriers.inside(data) if sort == "nsis" for text in found.texts]
+
+
+def shortcut_reasons(command):
+    """What stands out in the command of a shortcut."""
+    return _find([rule for rule in RULES + OTHER_RULES if rule[0] in (HIGH, NOTE)], command)
+
+
 def scan_program(data):
-    """Search the text inside a program, DLL or shortcut."""
+    """Search the text inside a program, DLL, shortcut or installer."""
     report = Report()
     wide = data.replace(b"\0", b"")  # turns UTF-16 text into plain text
-    report.text = "\n".join(strings(data, 6) + strings(wide, 6))
+    report.text = "\n".join(strings(data, 6) + strings(wide, 6) + _packed_texts(data))
     report.hits = {key: hits for key, hits in _find(RULES, report.text).items() if key[0] == HIGH}
     report.urls = _urls(report.text)
     return report
