@@ -306,3 +306,128 @@ def pyinstaller(scripts, modules=(), files=(), locked=False):
 
 def escaped(data):
     return '"' + "".join(f"\\{v:03d}" for v in data) + '"'
+
+
+# --- Prometheus: written after its format, with only the parts that matter for the text ---
+
+def _calculation(value, rand, depth=0):
+    """A number as a sum, sometimes of sums."""
+    if depth > 3 or depth and rand.random() < 0.7:
+        return hex(value).replace("0x", "0X") if value >= 0 and rand.random() < 0.2 else str(value)
+    other = rand.randrange(-(1 << 20), 1 << 20)
+    if rand.random() < 0.3 and value >= 0:
+        big = value + rand.randrange(1, 1 << 24)
+        parts, sign = (value + big * rand.randrange(1, 256), big), "%"
+        if parts[0] >= 1 << 53:  # Lua could not store that exactly
+            return str(value)
+    else:
+        parts, sign = rand.choice((((other, value - other), "+"), ((value + other, other), "-")))
+    left, right = (_calculation(p, rand, depth + 1) for p in parts)
+    return f"({left}){sign}({right})"
+
+
+def prometheus(texts, encoding="mixed", encrypt=True, sums=True, mixed_order=False, seed=1, plain=()):
+    rand = random.Random(seed)
+    multiply, add, root, first = rand.randrange(64) * 4 + 1, rand.randrange(1 << 20, 1 << 44) * 2 + 1, \
+        pow(3, rand.randrange(128) * 2 + 1, 257), rand.randrange(256)
+
+    def number(value):
+        return _calculation(value, rand) if sums else str(value)
+
+    def lock(text):
+        start = rand.randrange(1 << 45)
+        big, small, before, out, key = start, start % 255 + 2, first, bytearray(), []
+        for c in text:
+            if not key:
+                big = (big * multiply + add) % (1 << 45)
+                small = small * root % 257
+                if small == 1:
+                    small = root
+                r = small % 32
+                word = big >> 13 - (small - r) // 32 & 0xFFFFFFFF
+                key = list(((word >> r | word << 32 - r) & 0xFFFFFFFF).to_bytes(4, "big"))
+            out.append(c - key.pop(0) - before & 255)
+            before = c
+        return bytes(out), start
+
+    a64 = rand.sample(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 64)
+    a85 = rand.sample(range(33, 118), 85)
+    marks = rand.sample("0Ab!{;", 2)
+
+    def as64(data):
+        return base64.b64encode(data).translate(bytes.maketrans(
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", bytes(a64)))
+
+    def as85(data):
+        out = b""
+        for i in range(0, len(data), 4):
+            part = data[i:i + 4]
+            value, chars = int.from_bytes(part.ljust(4, b"\0"), "big"), []
+            for _ in range(5):
+                value, c = divmod(value, 85)
+                chars.append(a85[c])
+            out += bytes(chars[::-1])[:len(part) + 1]
+        return out
+
+    def encode(data):
+        if encoding == "mixed":
+            return marks[0].encode() + as64(data) if rand.random() < 0.5 else marks[1].encode() + as85(data)
+        return as64(data) if encoding == "base64" else as85(data)
+
+    def quote(data):
+        return '"' + "".join(chr(v) if 32 <= v < 127 and v not in b"\"'\\" else f"\\{v:03d}" for v in data) + '"'
+
+    def alphabet(chars):
+        items = [(c, i) for i, c in enumerate(chars)]
+        rand.shuffle(items)
+        return "{" + ",".join((chr(c) if chr(c).isalpha() else f"[{quote(bytes([c]))}]") + "=" + number(i) for c, i in items) + "}"
+
+    items = [(lock(t.encode()) if encrypt else (t.encode(), None)) for t in texts] + [(t.encode(), None) for t in plain]
+    order = list(range(len(items)))
+    rand.shuffle(order)
+    stored = [items[i][0] for i in order]
+    places = {i: n for n, i in enumerate(order)}
+    turn = rand.randrange(1, len(items)) if len(items) > 1 else 0
+    # what the script does with it: turn all around, then the first part, then the rest
+    turned = (stored[:turn][::-1] + stored[turn:][::-1])[::-1]
+    offset = rand.randrange(-65535, 65535)
+
+    def use(i):
+        return f"A({number(places[i] + 1 - offset)})"
+
+    size = len(items)
+    code = "return(function(...)local L={" + ";".join(quote(encode(t)) for t in turned) + "}"
+    if turn:
+        pairs = ((1, size), (1, turn), (turn + 1, size))
+        code += "for i,v in ipairs({" + ",".join(f"{{{number(a)},{number(b)}}}" for a, b in pairs) + "})do end "
+    code += f"local function A(i)return L[i{'-' if offset < 0 else '+'}({number(abs(offset))})]end "
+    if encoding != "base85":
+        code += f"local b={alphabet(a64)} "
+    if encoding != "base64":
+        code += f"local c={alphabet(a85)} "
+    if encrypt:
+        keys = [f"R={number(multiply)}", f"Q={number(add)}", f"P={number(1 << 45)}", f"O={number(root)}", f"N={number(257)}",
+                f"M={number(first)}", f"K={number(256)}"]
+        if mixed_order:
+            rand.shuffle(keys)
+            code += " ".join(keys) + " "
+        else:
+            code += f"s=(s*({number(multiply)})+({number(add)}))%({number(1 << 45)}) t=t*({number(root)})%({number(257)}) " \
+                    f"p=({number(first)}) "
+    uses = []
+    for i, (_, own) in enumerate(items):
+        if own is None:
+            uses.append([f"r{i}={use(i)}"])
+        elif mixed_order:
+            uses.append([f"r{i}={use(i)}", f"q{i}={number(own)}"])
+        else:
+            uses.append([f"print(S[D({use(i)},{number(own)})])"])
+    if mixed_order:  # a register machine: things that do not depend on each other change places
+        parts = [part for item in uses for part in item]
+        for i in range(len(parts)):
+            j = max(0, i - rand.randrange(12))
+            parts.insert(j, parts.pop(i))
+        code += " ".join(parts)
+    else:
+        code += " ".join(part for item in uses for part in item)
+    return (code + " end)(...)").encode()

@@ -13,7 +13,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_static_check import bytecode, cli, files, luatext, pe, python, report, scan, scramble, unpack
+from lua_static_check import bytecode, cli, files, luatext, pe, prometheus, python, report, scan, scramble, unpack
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -594,6 +594,82 @@ class Scramblers(unittest.TestCase):
         for source in (b"a" * 300_000, b"a.b:" * 60_000, b'f("' * 60_000, b"{1," * 60_000, b"f({1,1,1,1," + b"1," * 60_000):
             scramble.solve(source)
         self.assertLess(time.monotonic() - start, 10)
+
+
+class Prometheus(unittest.TestCase):
+    TEXTS = Scramblers.TEXTS + ["readfile", "string", "char", "caf\u00e9", "\u043f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440"]
+
+    def test_every_layout(self):
+        for encoding in ("mixed", "base64", "base85"):
+            for encrypt, mixed_order in ((False, False), (True, False), (True, True)):
+                for seed in range(3):
+                    with self.subTest(encoding=encoding, encrypt=encrypt, mixed_order=mixed_order, seed=seed):
+                        source = samples.prometheus(self.TEXTS, encoding, encrypt, mixed_order=mixed_order, seed=seed, plain=["valid"])
+                        result, = unpack.unpack(source)
+                        self.assertEqual(result.protector, "Prometheus")
+                        self.assertEqual(set(result.texts), {*self.TEXTS, "valid"})
+                        self.assertTrue(result.complete)
+
+    def test_known_answer(self):
+        # the example in the documentation of Prometheus 0.2.6
+        source = rb"""local x, F do local K, J, j = 0, 2, {} local function B() if #j == 0 then
+            K = (K * 173 + 8408159861491) % 35184372088832 repeat J = (J * 160) % 257 until J ~= 1 end end
+            function F(x, k) K = k % 35184372088832 J = k % 255 + 2 local i = 198 end end
+            print(x[F("\219\018Q%~Y\225\128u\128\208&\155", 6909832146399)])"""
+        self.assertEqual(prometheus.texts(source), (["Hello, World!"], 0, 0, True))
+
+    def test_very_short_texts_can_stay_unsure(self):
+        result, = unpack.unpack(samples.prometheus([*self.TEXTS, "x", "ui"], mixed_order=True))
+        self.assertLessEqual(set(result.texts) - {"x", "ui"}, set(self.TEXTS))
+        self.assertTrue(result.mostly)
+        self.assertFalse(result.complete)
+
+    def test_the_text_is_judged(self):
+        for mixed_order in (False, True):
+            found = scan.scan(samples.prometheus(self.TEXTS, mixed_order=mixed_order))
+            self.assertIn((scan.HIGH, "can send data to a chat or upload site"),
+                          scan.scan(samples.prometheus(["https://discord.com/api/webhooks/1/abc", *self.TEXTS])).hits)
+            self.assertEqual((found.level, found.blind), (scan.HIGH, []))
+
+    def test_changed_keys_are_not_called_checked(self):
+        source = samples.prometheus(self.TEXTS, sums=False).replace(b"%(257)", b"%(257)", 1)
+        root = source[source.index(b"t=t*(") + 5:].split(b")")[0]
+        found = scan.scan(source.replace(b"t=t*(" + root, b"t=t*(1" + root))
+        self.assertTrue(found.blind)
+
+    def test_newest_version_with_tables_taken_apart(self):
+        table = ",".join(f"[r{i}]=q{i}" for i in range(64))
+        self.assertTrue(scan.scan(f"local function f() local t={{{table}}} end".encode()).blind)
+
+    def test_normal_scripts_are_left_alone(self):
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        table = ",".join(f'["{c}"]={i}' for i, c in enumerate(letters))
+        for source in (f'local d={{{table}}} local names={{"Head","Body","Legs"}}',
+                       'local max = 35184372088832 f("text", 257) g("other", 5000000)'):
+            self.assertEqual([r.protector for r in unpack.unpack(source.encode())], [])
+
+    def test_numbers_as_sums(self):
+        for text, value in (("(3+4)*2-(-5)", 19), ("2^3^0", 2), ("-2^2", -4), ("1.5e3%0X10", 12), ("10-3-2", 5), ("2*3^2", 18)):
+            self.assertEqual(prometheus._fold(prometheus._tokens(text.encode()))[0], ("n", value))
+        for text in ("x*3+4", "x-3+4", "3+4*x"):
+            self.assertEqual(len(prometheus._fold(prometheus._tokens(text.encode()))), 5)
+
+    def test_damage_never_crashes(self):
+        rand = random.Random(3)
+        whole = samples.prometheus(self.TEXTS, mixed_order=True)
+        for _ in range(60):
+            data = bytearray(whole)
+            for _ in range(rand.randrange(1, 6)):
+                data[rand.randrange(len(data))] = rand.randrange(256)
+            prometheus.texts(bytes(data))
+            prometheus.texts(whole[:rand.randrange(len(whole))])
+
+    def test_stays_fast(self):
+        start = time.monotonic()
+        mark = b" 35184372088832 257 "
+        for part in (b"(", b"-", b"{", b"1+", b"((1)", b"{1,", b'{"', b"2^", b'["a"]=1,', b"[a]=b,", b"function(", b"1 3 "):
+            prometheus.texts(part * (120_000 // len(part)) + mark)
+        self.assertLess(time.monotonic() - start, 20)
 
 
 class CommandLine(unittest.TestCase):

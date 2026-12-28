@@ -13,7 +13,7 @@ import struct
 import sys
 import zlib
 
-from . import bytecode, files, python, scramble
+from . import bytecode, files, prometheus, python, scramble
 from .luraph import readable, texts13, texts14
 from .luatext import literals, plain_numbers, printable, strings
 
@@ -597,7 +597,21 @@ def scrambled(source):
     return results
 
 
-UNPACKERS = (luraph, ironbrew2, moonsec, psu, embedded, bytecode_inside)
+def prometheus_texts(source):
+    found = prometheus.texts(source)
+    if found is None:
+        return []
+    texts, left, short, encrypted = found
+    label = "encrypted text" if encrypted else "own alphabet"
+    if not left and not short:
+        return [Result("Prometheus", label, texts=texts, complete=True)]
+    if len(texts) > 9 * left:
+        return [Result("Prometheus", label, texts=texts, mostly=True,
+                       notes=[f"{left + short} of its texts could not be read, {short} of them shorter than 4 letters."])]
+    return [Result("Prometheus", label, texts=texts, notes=["Its text could not be decoded: treat it as NOT checked."])]
+
+
+UNPACKERS = (luraph, ironbrew2, moonsec, psu, prometheus_texts, embedded, bytecode_inside)
 #: Results that do not say that the script as a whole is packed.
 PARTS = ("Hidden file", "Scrambled text", "Packed code")
 
