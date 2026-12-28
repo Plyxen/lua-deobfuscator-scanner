@@ -1,10 +1,10 @@
-# lua-static-check
+# lua-decode-check
 
-Check scripts from strangers for signs of malware **without running them**. It is made for Lua, plain or
+Decode protected scripts and check them for signs of malware **without running them**. It is made for Lua, plain or
 compiled, and for programs made from Python. It also looks at PowerShell, batch, VBS and JavaScript files,
 Java programs, Office macros, shortcuts, installers, other programs, DLLs and archives.
 
-It is plain Python with no other packages needed.
+It is plain Python with no other packages needed. Up to version 0.7.0 it was called `lua-static-check`.
 
 ## Use
 
@@ -16,19 +16,19 @@ report in the folder `out`. This needs Python from python.org, which lets Window
 **With commands**, from this folder:
 
 ```
-python -m lua_static_check <folders or files>
+python -m lua_decode_check <folders or files>
 ```
 
 That checks everything and shows only what needs a look. The other commands:
 
 ```
-python -m lua_static_check report <folder or file> [-o <new file.md>]
-python -m lua_static_check decode <folder or file> [-o <new folder>]
-python -m lua_static_check show   <folder or file> "<search pattern>"
-python -m lua_static_check scan   <folder or file> [--all]
-python -m lua_static_check list   <folder or file>
-python -m lua_static_check unpack <script> [-o <new folder>]
-python -m lua_static_check pe     <dll or exe>
+python -m lua_decode_check report <folder or file> [-o <new file.md>]
+python -m lua_decode_check decode <folder or file> [-o <new folder>]
+python -m lua_decode_check show   <folder or file> "<search pattern>"
+python -m lua_decode_check scan   <folder or file> [--all]
+python -m lua_decode_check list   <folder or file>
+python -m lua_decode_check unpack <script> [-o <new folder>]
+python -m lua_decode_check pe     <dll or exe>
 ```
 
 | Command | What it does |

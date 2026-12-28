@@ -295,7 +295,7 @@ def write(path, jobs=None):
     checked, skipped = check(path, jobs)
     counts = collections.Counter(c.verdict for c in checked)
     out = ["# Script report", "",
-           "Made by lua-static-check by reading only. Nothing was run.", "",
+           "Made by lua-decode-check by reading only. Nothing was run.", "",
            "- **A name in this report means the script contains it**, not that it is malware. "
            "Code that is switched off is listed apart.",
            "- **\"Nothing bad found\" is not a guarantee.** Text that is still packed cannot be checked.", "",

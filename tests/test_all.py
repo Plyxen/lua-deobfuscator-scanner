@@ -14,7 +14,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_static_check import bytecode, carriers, cli, files, luatext, pe, prometheus, python, report, scan, scramble, unpack
+from lua_decode_check import bytecode, carriers, cli, files, luatext, pe, prometheus, python, report, scan, scramble, unpack
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]

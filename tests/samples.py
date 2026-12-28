@@ -527,7 +527,7 @@ def macro(source):
 
 def msi(actions, files=()):
     """An MSI with these (type, source, target) steps."""
-    from lua_static_check.carriers import _packed_name
+    from lua_decode_check.carriers import _packed_name
     texts, number = ["CustomAction"], {"CustomAction": 1}
 
     def place(value):

@@ -299,7 +299,7 @@ def dropped(paths, folder, ask=input):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="lua-static-check",
+        prog="lua-decode-check",
         description="Check untrusted scripts without running them. With only a file or folder it runs 'check'.")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)

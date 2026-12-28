@@ -3,16 +3,16 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lua-static-check"
-version = "0.7.0"
-description = "Check untrusted Lua scripts for malware signs without running them"
+name = "lua-decode-check"
+version = "0.7.1"
+description = "Decode protected Lua scripts and check them for malware without running them"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
 dependencies = []
 
 [project.scripts]
-lua-static-check = "lua_static_check.cli:main"
+lua-decode-check = "lua_decode_check.cli:main"
 
 [tool.setuptools]
-packages = ["lua_static_check"]
+packages = ["lua_decode_check"]
