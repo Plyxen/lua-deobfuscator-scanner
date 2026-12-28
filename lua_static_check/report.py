@@ -153,7 +153,8 @@ def write(path):
         details += lines
     out = ["# Script report", "",
            "Made by lua-static-check by reading only. Nothing was run.", "",
-           "- **A name in this report means the script contains it**, not that it uses it or that it is malware.",
+           "- **A name in this report means the script contains it**, not that it uses it or that it is malware. "
+           "Code that is switched off counts too.",
            "- **\"Nothing bad found\" is not a guarantee.** Text that is still packed cannot be checked.", "",
            "| Script | Result | What it can do |", "|---|---|---|"] + table + [""]
     if skipped:

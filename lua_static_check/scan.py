@@ -19,7 +19,7 @@ RULES = (
     (HIGH, "spies on the user",
      r"SetWindowsHook\w*|BitBlt|keylog\w*|GetComputerName\w*|GetUserName\w*|GetAdaptersInfo|GetVolumeInformation\w*", 0),
     (HIGH, "looks for logins or wallets",
-     r"\bssfn|loginusers|config\.vdf|localstorage|local storage[\\/]|leveldb|Login Data|\bCookies\b|\bwallet|metamask|\bexodus\b|"
+     r"\bssfn|loginusers|config\.vdf|localstorage|local storage[\\/]|leveldb|Login Data|\bCookies\b|\bwallet|metamask|\bexodus(?:[\\/]|\.wallet)|"
      r"discord(?:canary|ptb)?[\\/]+(?:local|leveldb)", re.I),
     (HIGH, "sends data to a chat or paste site",
      r"discord(?:app)?\.com/api/webhooks|api\.telegram\.org|pastebin\.com|hastebin|transfer\.sh|anonfiles|\bngrok\b", re.I),

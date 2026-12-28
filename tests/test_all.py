@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 from lua_static_check import cli, files, luatext, pe, report, scan, unpack
 from tests import samples
@@ -120,7 +121,9 @@ class Scan(unittest.TestCase):
 
     def test_a_variable_called_storage_is_harmless(self):
         self.assertEqual(self.rules(b"local storage = {}"), set())
-        self.assertIn("looks for logins or wallets", self.rules(b"f('Discord/Local Storage/x')"))
+        self.assertEqual(self.rules(b"local exodus = {} print(exodus.yaw)"), set())
+        for path in (b"Discord/Local Storage/x", b"AppData/Exodus/x", b"exodus.wallet"):
+            self.assertIn("looks for logins or wallets", self.rules(b"f('" + path + b"')"))
 
     def test_escaped_text(self):
         hidden = "".join("\\%d" % ord(c) for c in "powershell")
@@ -274,6 +277,23 @@ class CommandLine(unittest.TestCase):
         code, out, _ = self.run_cli("pe", os.path.join(self.folder, "fake.lua"))
         self.assertEqual(code, 0)
         self.assertIn("starts programs: WinExec", out)
+
+    def test_missing_folder(self):
+        missing, target = os.path.join(self.folder, "nope"), os.path.join(self.folder, "r.md")
+        for args in (("list", missing), ("scan", missing), ("show", missing, "x"), ("report", missing, "-o", target)):
+            code, _, err = self.run_cli(*args)
+            self.assertEqual(code, 2, args)
+            self.assertIn("not found", err)
+        self.assertFalse(os.path.exists(target))
+
+    def test_folder_that_cannot_be_opened(self):
+        def closed(path, onerror):
+            onerror(PermissionError(13, "Permission denied", os.path.join(path, "locked")))
+            return []
+
+        with mock.patch("os.walk", closed):
+            _, out, _ = self.run_cli("scan", self.folder)
+        self.assertIn("[NOT CHECKED] locked: cannot open folder", out)
 
     def test_missing_file(self):
         self.assertEqual(self.run_cli("pe", os.path.join(self.folder, "nope"))[0], 2)

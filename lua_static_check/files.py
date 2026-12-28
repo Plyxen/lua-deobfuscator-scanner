@@ -1,5 +1,6 @@
 """Find files, look inside zip archives, and tell what a file really is."""
 import collections
+import errno
 import hashlib
 import io
 import math
@@ -94,12 +95,17 @@ def _expand(name, data, depth, budget):
 
 def walk(path):
     """Yield an Entry for every file below ``path``, including files inside zips."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    closed = []  # folders that could not be opened
     if os.path.isfile(path):
         found = [path]
         base = os.path.dirname(path)
     else:
         base = path
-        found = [os.path.join(d, f) for d, _, names in os.walk(path) for f in names]
+        found = [os.path.join(d, f) for d, _, names in os.walk(path, onerror=closed.append) for f in names]
+    for error in closed:
+        yield Entry(os.path.relpath(error.filename, base), problem=f"cannot open folder: {error.strerror}")
     for full in sorted(found, key=str.lower):
         name = os.path.relpath(full, base or ".")
         try:
