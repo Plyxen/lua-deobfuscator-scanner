@@ -1,5 +1,6 @@
 """Builds small, harmless samples in the layouts the unpackers expect. No real script is included."""
 import base64
+import random
 import struct
 import zlib
 
@@ -33,28 +34,65 @@ def quoted(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def luraph13(programs, add=19):
-    """``programs`` is a list of (multiplier, texts); the first key byte of the file is shared."""
-    first = 91
-    data = bytearray([first])
-    for mul, texts in programs:
-        key = first
-        for text in texts:
-            data += b"\x07" + struct.pack("<I", len(text))
-            for c in text.encode():
-                data.append(c ^ key)
-                key = (mul * key + add) & 255
-            data += b"\x03\xff\xfe"
-        data += bytes(range(200, 256)) * 2
+OWN = ["string", "setfenv", "getmetatable", "table index is out of range", "bad argument to the function", "number",
+       "attempt to call a missing value", "boolean", "unable to dump the given function", "coroutine", "rawset"]
+SCRIPT = ["set_event_callback", "get_local_player", "Anti-aim builder", "readfile", "https://example.com/pack.zip",
+          "renderer", "Slow motion", "clipboard", "Default config was loaded", "x", "visible", "\u043f\u0440\u0438\u0432\u0435\u0442",
+          "get_prop", "loadstring", "measure_text", "Double tap", "client", "entity", "Hide shots", "globals"]
+
+
+def _second(text, seed, a=69, c=19, mixed=7):
+    out, key = bytearray([seed]), seed
+    for v in text.encode():
+        key = (a * key + c) & 255
+        out.append(v ^ key ^ mixed)
+    return bytes(out)
+
+
+def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8):
+    """The protector's own functions, then the script's, whose texts have a second key."""
+    noise = random.Random(5)
+    state = 91
+    data = bytearray([state])
+    texts = [t.encode() for t in own] + [_second(t, noise.randrange(256)) for t in script]
+    starts = {*range(0, len(own), per_function), *range(len(own), len(texts), per_function)}
+    for number, text in enumerate(texts):
+        if number in starts:
+            mul = noise.randrange(1, 256, 4)
+            data += bytes(noise.randrange(128, 256) for _ in range(90)) + bytes([mul, 9])
+        body = bytes(noise.randrange(256) for _ in range(junk)) + text
+        data += b"\x07" + struct.pack("<I", len(body))
+        for v in body:
+            data.append(v ^ state)
+            state = (mul * state + add) & 255
+        if number % 5 == 2:
+            data += b"\x21" + struct.pack("<d", number)
+    data += bytes(range(200, 256))
     return f"local d,k=\"LPH]{hex_rle(bytes(data), 'H')}\",0;while true do k=(a*k+0x13)%256;end".encode()
 
 
-def luraph14():
-    return f"return({quoted('LPH)' + base85(bytes(range(256)) * 4))})".encode()
+def luraph14(texts=None):
+    """Without texts: only noise, as in a version that is not known."""
+    noise = random.Random(6)
+    data = b""
+    for text in texts or ():
+        body = _second(text, noise.randrange(256), 153, 159, 206)
+        size = bytes([len(body) & 127 | 128, len(body) >> 7]) if len(body) > 127 else bytes([len(body)])
+        data += b"\x78" + size + body
+    data += bytes(noise.randrange(256) for _ in range(1000))
+    return f"return({quoted('LPH)' + base85(data))})".encode()
 
 
-def ironbrew2(texts):
-    data = b"\x01\x02" + b"".join(b"\x03" + struct.pack("<I", len(t)) + t.encode() for t in texts)
+def ironbrew2(texts, key=0, whole=True):
+    """``whole`` is the full layout: constants, parameter count, steps, inner functions."""
+    data = b"" if whole else b"\x01\x02"
+    if whole:
+        data += struct.pack("<i", len(texts) + 1) + b"\x01\x01"
+    data += b"".join(b"\x03" + struct.pack("<I", len(t)) + t.encode() for t in texts)
+    if whole:
+        data += b"\x02" + struct.pack("<i", 40) + b"\x00" + b"\x01\x00\x02\x00\x03\x00\x04\x00" + b"\x01" * 39
+        data += struct.pack("<i", 0)
+    data = bytes(v ^ key for v in data)
     return f"return v15(\"LOL!{hex_rle(data, 'Q')}\",getfenv())".encode()
 
 

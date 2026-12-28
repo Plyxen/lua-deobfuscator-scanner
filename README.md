@@ -23,7 +23,7 @@ python -m lua_static_check pe     <dll or exe>
 |---|---|
 | `list` | Shows each file's real type, such as a program renamed to `.lua` |
 | `scan` | Finds code that starts programs, downloads files, looks for logins, uses webhooks and so on. Looks inside zips, escaped text, base64 and the protectors below. Ends with code 1 if anything is HIGH |
-| `report` | Explains in plain words what each script can do: links, files, clipboard, programs it starts and so on. For MoonSec and PSU it also says in which function. It describes the script and never prints its code |
+| `report` | Explains in plain words what each script can do: links, files, clipboard, programs it starts and so on. For IronBrew2, MoonSec and PSU it also says in which function. It describes the script and never prints its code |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
 | `unpack` | Opens protected scripts and saves the text and hidden files. It never overwrites files |
 | `pe` | Lists what a DLL or program imports and what that lets it do |
@@ -34,12 +34,13 @@ python -m lua_static_check pe     <dll or exe>
 |---|---|
 | MoonSec V3 | All text constants |
 | PSU | All text constants |
-| IronBrew2 (`LOL!`) | Text constants, unless they are encrypted |
-| Luraph 13 (`LPH` + hex) | The container and part of the text, mostly the protector's own |
-| Luraph 14 (`LPH)` + base85) | The container only |
+| IronBrew2 (`LOL!`) | All text constants in the usual layout, otherwise what can be found |
+| Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
+| Luraph 14 (`LPH)` + base85) | Most text constants, same way |
 | Files hidden as base64 | The file, also when packed with zlib, gzip or the Windows Compression API (that last one only on Windows) |
 
-It does **not** give you the original source code back. The formats were worked out from a small
+It does **not** give you the original source code back. For Luraph the text is found by searching,
+so a few texts can be missing or wrong. The formats were worked out from a small
 number of real files, so other versions of these protectors may not open.
 
 ## Read this before you trust a result

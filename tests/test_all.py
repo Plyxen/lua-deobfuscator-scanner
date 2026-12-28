@@ -43,26 +43,46 @@ class Unpackers(unittest.TestCase):
         data = b"abababababab" * 20 + bytes(range(256))
         self.assertEqual(unpack.lzw36(samples.lzw36(data).encode()), data)
 
-    def test_luraph13_reads_every_program(self):
-        first = ["setfenv", "this is one long readable sentence", "modf", "rawget"]
-        second = ["another long readable sentence, number two", "gsub", "loadstring"]
-        result = self.one(samples.luraph13([(101, first), (13, second)]), "Luraph 13")
-        self.assertIn("this is one long readable sentence", result.texts)
-        self.assertIn("rawget", result.texts)
-        self.assertIn("loadstring", result.texts)
-        self.assertFalse(result.complete)
-        self.assertIn("<PACKED DATA>", result.loader)
+    def test_luraph13(self):
+        for junk in (2, 4, 11):
+            result = self.one(samples.luraph13(junk=junk), "Luraph 13")
+            own, script = result.functions
+            self.assertLessEqual({t for t in samples.OWN if len(t) > 7}, set(own))
+            self.assertEqual(script, samples.SCRIPT)
+            self.assertTrue(result.mostly)
+            self.assertFalse(result.complete)
+            self.assertIn("<PACKED DATA>", result.loader)
 
-    def test_luraph14_opens_container_only(self):
-        data = bytes(range(256)) * 2
-        source = f"return({samples.quoted('LPH)' + samples.base85(data))})".encode()
-        result = self.one(source, "Luraph 14")
-        self.assertEqual(result.data, data)
+    def test_luraph13_with_only_its_own_text(self):
+        result = self.one(samples.luraph13(script=()), "Luraph 13")
+        self.assertIn("table index is out of range", result.texts)
+        self.assertFalse(result.mostly)
+        self.assertIn("NOT checked", result.notes[0])
+
+    def test_luraph14(self):
+        texts = samples.SCRIPT + [f"menu entry number {i}" for i in range(20)] + ["a long text " * 30]
+        result = self.one(samples.luraph14(texts), "Luraph 14")
+        self.assertEqual(result.texts[:len(texts)], texts)
+        self.assertTrue(result.mostly)
         self.assertFalse(result.complete)
+
+    def test_unknown_luraph14(self):
+        result = self.one(samples.luraph14(), "Luraph 14")
+        self.assertEqual((result.texts, result.mostly, result.complete), ([], False, False))
 
     def test_ironbrew2(self):
         texts = [t * 6 for t in TEXTS]
-        self.assertEqual(self.one(samples.ironbrew2(texts), "IronBrew2").texts, texts)
+        for key in (0, 77):
+            result = self.one(samples.ironbrew2(texts, key), "IronBrew2")
+            self.assertEqual(result.texts, texts)
+            self.assertEqual(result.functions, [texts])
+            self.assertTrue(result.complete)
+
+    def test_ironbrew2_with_another_layout(self):
+        texts = [t * 6 for t in TEXTS]
+        result = self.one(samples.ironbrew2(texts, whole=False), "IronBrew2")
+        self.assertEqual(result.texts, texts)
+        self.assertFalse(result.complete)
 
     def test_moonsec(self):
         texts = TEXTS + ["local function", "return value", "get_players", "the quick brown fox jumps over it",
@@ -97,7 +117,7 @@ class Unpackers(unittest.TestCase):
 
     def test_damaged_data_does_not_crash(self):
         random.seed(2)
-        good = [samples.luraph13([(101, ["a long readable sentence for the key"])]), samples.ironbrew2(TEXTS * 9),
+        good = [samples.luraph13(), samples.luraph14(samples.SCRIPT * 3), samples.ironbrew2(TEXTS * 9),
                 samples.moonsec(TEXTS * 9), samples.psu(TEXTS * 9), samples.hidden_file(os.urandom(900))]
         for source in good:
             for _ in range(6):
@@ -143,7 +163,8 @@ class Scan(unittest.TestCase):
         self.assertIn("starts programs", self.rules(samples.ironbrew2(TEXTS * 5)))
 
     def test_partly_read_files_are_reported(self):
-        self.assertTrue(scan.scan(samples.luraph13([(101, ["one long readable sentence for the key"])])).blind)
+        self.assertTrue(scan.scan(samples.luraph13()).blind)
+        self.assertFalse(scan.scan(samples.luraph14()).mostly)
 
     def test_patterns_stay_fast_on_packed_data(self):
         text = "".join(random.Random(3).choices("0123456789ABCDEF", k=300_000))
@@ -172,6 +193,12 @@ class Report(unittest.TestCase):
         self.assertEqual(report.file_names('run("C:\\\\a b\\\\x.exe", "csgo/sound/s.wav") y.z'), ["b\\\\x.exe", "csgo/sound/s.wav"])
         _, _, lines = report.describe("a.lua", b"get('https://a.example/pack.zip', 'https://b.example/forum')")
         self.assertIn("**Points straight at a file, so probably a download:** `https://a.example/pack.zip`", lines)
+
+    def test_mostly_read_luraph_file(self):
+        result, _, lines = report.describe("a.lua", samples.luraph13())
+        self.assertEqual(result, "Nothing bad found, small parts unread")
+        self.assertIn("| the script | Files, Clipboard, Runs text as code | `clipboard`, `loadstring`, `readfile` |", lines)
+        self.assertNotIn("incomplete", "\n".join(lines))
 
     def test_harmless_script(self):
         result, headings, lines = report.describe("a.lua", b"local speed = 5\nprint(speed)")

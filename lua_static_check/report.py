@@ -73,6 +73,8 @@ def abilities(text):
 def verdict(report):
     if report.level == scanner.HIGH:
         return "READ IT FIRST"
+    if report.mostly:
+        return "Nothing bad found, small parts unread"
     if report.blind:
         return "Not fully readable"
     return "Nothing bad found"
@@ -87,14 +89,15 @@ def describe(name, data):
         rules = [f"{rule} ({_some(hits, 4)})" for (level, rule), hits in report.hits.items() if level == scanner.HIGH]
         lines += [f"- **Why:** {'; '.join(rules)}"]
     for result in report.protectors:
-        opened = "all of its text was opened" if result.complete else "only partly opened"
+        opened = "all of its text was opened" if result.complete else \
+            "nearly all of its text was opened" if result.mostly else "only partly opened"
         what = "Hidden file inside" if result.protector == "Hidden file" else f"Packed with {_code(result.protector)}"
         lines.append(f"- **{what}** ({_code(result.label)}): {opened}, "
                      f"{len(result.texts)} text{'' if len(result.texts) == 1 else 's'}")
     for reason in dict.fromkeys(report.blind):
         lines.append(f"- **Not checked:** {safe(reason)}")
 
-    if report.blind:
+    if report.blind and not report.mostly:
         lines.append("- **The lists below are incomplete.** The packed part can do more than what is shown here.")
 
     lines += ["", "**What it can do**", ""]
@@ -126,11 +129,12 @@ def describe(name, data):
         for number, texts in enumerate(result.functions):
             hits = abilities("\n".join(texts))
             if hits:
-                rows.append(f"| {number} | {', '.join(hits)} | {_some(sorted(set().union(*hits.values())), 6)} |")
+                part = result.names[number] if result.names else number
+                rows.append(f"| {part} | {', '.join(hits)} | {_some(sorted(set().union(*hits.values())), 6)} |")
         if rows:
             lines += ["", f"**Where in the {_code(result.protector)} part** "
-                      f"({len(result.functions)} functions, only the ones that matter)", "",
-                      "| Function | Ability | Found |", "|---|---|---|"] + rows
+                      + ("" if result.names else f" ({len(result.functions)} functions, only the ones that matter)"), "",
+                      f"| {'Part' if result.names else 'Function'} | Ability | Found |", "|---|---|---|"] + rows
     return verdict(report), list(found), lines + [""]
 
 

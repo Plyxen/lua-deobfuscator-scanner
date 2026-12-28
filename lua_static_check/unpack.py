@@ -14,13 +14,15 @@ import sys
 import zlib
 
 from . import files
+from .luraph import readable, texts13, texts14
 from .luatext import literals, plain_numbers, printable, strings
 
 MAX_OUTPUT = 50_000_000
 
 
 class Result:
-    def __init__(self, protector, label, data=b"", texts=(), notes=(), loader=None, complete=False, functions=()):
+    def __init__(self, protector, label, data=b"", texts=(), notes=(), loader=None, complete=False, functions=(),
+                 mostly=False, names=()):
         self.protector = protector
         self.label = label
         self.data = data
@@ -29,8 +31,12 @@ class Result:
         self.loader = loader
         #: True only when the whole container was parsed, so ``texts`` is the full list.
         self.complete = complete
+        #: True when nearly all of the text was found, without proof that none is missing.
+        self.mostly = mostly
         #: The texts of each function on its own, where the format shows that.
         self.functions = list(functions)
+        #: What to call those parts, when they are not simply numbered functions.
+        self.names = list(names)
 
 
 class Bad(Exception):
@@ -147,172 +153,11 @@ def _sized_strings(data, minimum=1, limit=4000):
     return list(dict.fromkeys(found))
 
 
-# --- Luraph -----------------------------------------------------------------
+def _function_tree(data, order, tags):
+    """Read the text of each function in an IronBrew2 or MoonSec file.
 
-_STEP = re.compile(r"=\((\w+)\*(\w+)\+(\d+)\)%256")
-
-
-def luraph_keys(loader):
-    """Find ``k = (a*k + c) % 256`` in a loader: the byte stream that hides its strings.
-
-    ``a`` is often kept in a variable, so then every value that gives a full cycle is returned.
+    ``order`` and ``tags`` are shuffled in every protected file.
     """
-    found = []
-    for m in _STEP.finditer(loader):
-        known = [int(x) for x in m.groups()[:2] if x.isdigit()]
-        for mul in known or range(1, 256, 4):
-            if (mul, int(m[3])) not in found:
-                found.append((mul, int(m[3])))
-    return found
-
-
-def _xor(left, right):
-    size = len(left)
-    return (int.from_bytes(left, "little") ^ int.from_bytes(right, "little")).to_bytes(size, "little")
-
-
-class _Stream:
-    """The running key ``k = (mul*k + add) % 256`` laid over text; it only moves on when a string is read."""
-
-    def __init__(self, data, mul, add):
-        self.data = data
-        order, state, seen = [], data[0], set()
-        while state not in seen:
-            seen.add(state)
-            order.append(state)
-            state = (mul * state + add) & 255
-        self.cycle = len(order) if state == data[0] else 0
-        self.keys = bytes(order) * 24
-        self.longest = self.cycle * 20
-
-    def read(self, pos, size, phase, minimum=3):
-        """The text at ``pos`` if the key fits there, else None. Up to 15 junk bytes may come first."""
-        # the last bytes first: almost every wrong guess stops here
-        at = pos + max(size - 8, min(size - 1, 15))
-        if _xor(self.data[at:pos + size], self.keys[phase + at - pos:phase + size]).translate(None, _READABLE):
-            return None
-        plain = _xor(self.data[pos:pos + size], self.keys[phase:phase + size])
-        for skip in range(min(16, size - minimum + 1)):
-            if not plain[skip:].translate(None, _READABLE):
-                return plain[skip:].decode("ascii")
-        return None
-
-    def anywhere(self, pos, size, minimum):
-        for phase in range(self.cycle):
-            text = self.read(pos, size, phase, minimum)
-            if text is not None:
-                return phase, text
-        return None
-
-    def strings(self, tags):
-        found, pos, phase, last, data = [], 1, 0, 0, self.data
-        while pos + 5 < len(data):
-            if data[pos] in tags:
-                size = int.from_bytes(data[pos + 1:pos + 5], "little")
-                if 1 <= size < self.longest and pos + 5 + size <= len(data):
-                    # a short text proves little, so only trust it right after another one
-                    near = pos - last <= 64
-                    text = self.read(pos + 5, size, phase, 1 if near else 6)
-                    hit = None if text is None else (phase, text)
-                    if hit is None and size >= 14:
-                        hit = self.anywhere(pos + 5, size, 12)
-                    if hit:
-                        found.append(hit[1])
-                        phase = (hit[0] + size) % self.cycle
-                        pos = last = pos + 5 + size
-                        continue
-            pos += 1
-        return found
-
-
-def _luraph_texts(data, candidates):
-    """Read the strings with every key that fits; one file can hold several programs, each with its own key."""
-    places = []
-    for pos in range(1, len(data) - 5):
-        size = int.from_bytes(data[pos + 1:pos + 5], "little")
-        if 28 <= size <= 200 and pos + 5 + size <= len(data) and len(set(data[pos + 5:pos + 5 + size])) > size * 0.45:
-            places.append((pos, size))
-            if len(places) == 400:
-                break
-    keys, texts = [], []
-    for mul, add in candidates:
-        stream = _Stream(data, mul, add)
-        # 24 readable characters in a row do not happen by accident
-        tags = {data[pos] for pos, size in places if stream.anywhere(pos + 5, size, 24)}
-        if tags:
-            keys.append((mul, add))
-            texts += stream.strings(tags)
-    return keys, [t for t in dict.fromkeys(texts) if len(t) >= 3]
-
-
-def luraph(source):
-    results = []
-    for start, end, value in literals(source, 200):
-        if value[:3] != b"LPH":
-            continue
-        text = source[:start] + b'"<PACKED DATA>"' + source[end:]
-        loader = plain_numbers(text.decode("latin-1"))
-        body = value[4:]
-        if value[3:4] == b")":
-            results.append(Result(
-                "Luraph 14", "base85 container", base85(body), loader=loader,
-                notes=["Container opened. Its text has another layer that differs per file: NOT readable here."]))
-            continue
-        try:
-            data, bad = hex_rle(body)
-        except Bad:
-            continue
-        if not data or bad > len(body) // 100:
-            continue
-        notes, texts = [], []
-        keys, texts = _luraph_texts(data, luraph_keys(loader))
-        for mul, add in keys:
-            notes.append(f"String key found: k = ({mul}*k + {add}) % 256")
-        if not keys:
-            notes.append("No string key found.")
-        notes.append("Mostly the protector's own text. The script's main text can have a second layer: "
-                     "treat it as NOT checked.")
-        results.append(Result("Luraph 13", "hex container", data, texts, notes, loader))
-    return results
-
-
-# --- IronBrew2 --------------------------------------------------------------
-
-def ironbrew2(source):
-    results = []
-    for _, _, value in literals(source, 100):
-        if value[:4] != b"LOL!":
-            continue
-        try:
-            data, bad = hex_rle(value[4:])
-        except Bad:
-            continue
-        if not data or bad > len(value) // 100:
-            continue
-        texts = _sized_strings(data)
-        results.append(Result("IronBrew2", "LOL! container", data, texts or strings(data),
-                              [] if texts else ["Text is encrypted in this file; showing raw strings."]))
-    return results
-
-
-# --- MoonSec V3 -------------------------------------------------------------
-
-_WORDS = (b"string", b"table", b"function", b"return", b"insert", b"local ", b"get", b"math", b"print")
-
-
-def _moonsec_bytes(value, key, limit=None):
-    table = {c: i for i, c in enumerate(value[:16])}
-    body = value[16:16 + limit * 2] if limit else value[16:]
-    out, rolling = bytearray(), key
-    for i in range(0, len(body) - 1, 2):
-        # characters outside the alphabet are junk and count as 0
-        out.append((table.get(body[i], 0) * 16 + table.get(body[i + 1], 0) + rolling) & 255)
-        rolling = (rolling + key) & 255
-    return bytes(out)
-
-
-def _moonsec_parse(data, order, tags):
-    """Read the function tree. ``order`` and ``tags`` are shuffled in every protected file."""
     reader, functions = Reader(data), []
 
     def function(depth):
@@ -349,6 +194,113 @@ def _moonsec_parse(data, order, tags):
     if len(data) - reader.pos > 8:
         raise Bad
     return functions
+
+
+# --- Luraph -----------------------------------------------------------------
+
+_STEP = re.compile(r"=\((\w+)\*(\w+)\+(\d+)\)%256")
+
+
+def luraph_steps(loader):
+    """Find the ``c`` of ``k = (a*k + c) % 256`` in a loader: the byte stream that hides its strings."""
+    return list(dict.fromkeys(int(m[3]) for m in _STEP.finditer(loader)))
+
+
+_ABOUT = ("The script's own text was opened, but not the order of its steps. "
+          "A few texts can be missing or wrong.")
+
+
+def luraph(source):
+    results = []
+    for start, end, value in literals(source, 200):
+        if value[:3] != b"LPH":
+            continue
+        text = source[:start] + b'"<PACKED DATA>"' + source[end:]
+        loader = plain_numbers(text.decode("latin-1"))
+        body = value[4:]
+        if value[3:4] == b")":
+            data = base85(body)
+            texts = texts14(data)
+            results.append(Result(
+                "Luraph 14", "base85 container", data, _decoded(texts or ()), loader=loader, mostly=bool(texts),
+                notes=[_ABOUT if texts else "Container opened, but its text is NOT readable here."]))
+            continue
+        try:
+            data, bad = hex_rle(body)
+        except Bad:
+            continue
+        if not data or bad > len(body) // 100:
+            continue
+        own, main = [], None
+        for step in luraph_steps(loader):
+            own, main = texts13(data, step)
+            if own:
+                break
+        note = _ABOUT if main else "Only the protector's own text was opened: treat the script as NOT checked."
+        parts = [_decoded(own), _decoded(main or [])]
+        results.append(Result("Luraph 13", "hex container", data, _flat(parts), [note], loader, mostly=bool(main),
+                              functions=parts if main else (), names=("the protector itself", "the script")))
+    return results
+
+
+def _decoded(texts):
+    return [t for t in dict.fromkeys(t.decode("utf-8", "replace") for t in texts) if t]
+
+
+# --- IronBrew2 --------------------------------------------------------------
+
+def _ironbrew2_parse(data):
+    """The texts of each function, or None. One fixed key can lie over the whole file."""
+    for key in range(256):
+        plain = data.translate(bytes(v ^ key for v in range(256))) if key else data
+        for order in itertools.permutations("CNIF"):
+            for tags in itertools.permutations(range(4), 3):
+                try:
+                    functions = _function_tree(plain, order, tags)
+                except (Bad, struct.error, RecursionError):
+                    continue
+                raw = [c for f in functions for c in f]
+                if raw and sum(readable(c) for c in raw) >= 0.9 * len(raw):
+                    return [[c.decode("utf-8", "replace") for c in f] for f in functions]
+    return None
+
+
+def ironbrew2(source):
+    results = []
+    for _, _, value in literals(source, 100):
+        if value[:4] != b"LOL!":
+            continue
+        try:
+            data, bad = hex_rle(value[4:])
+        except Bad:
+            continue
+        if not data or bad > len(value) // 100:
+            continue
+        groups = _ironbrew2_parse(data)
+        if groups:
+            results.append(Result("IronBrew2", f"{len(groups)} functions", data, _flat(groups),
+                                  complete=True, functions=groups))
+            continue
+        texts = _sized_strings(data)
+        results.append(Result("IronBrew2", "LOL! container", data, texts or strings(data),
+                              [] if texts else ["Text is encrypted in this file; showing raw strings."]))
+    return results
+
+
+# --- MoonSec V3 -------------------------------------------------------------
+
+_WORDS = (b"string", b"table", b"function", b"return", b"insert", b"local ", b"get", b"math", b"print")
+
+
+def _moonsec_bytes(value, key, limit=None):
+    table = {c: i for i, c in enumerate(value[:16])}
+    body = value[16:16 + limit * 2] if limit else value[16:]
+    out, rolling = bytearray(), key
+    for i in range(0, len(body) - 1, 2):
+        # characters outside the alphabet are junk and count as 0
+        out.append((table.get(body[i], 0) * 16 + table.get(body[i + 1], 0) + rolling) & 255)
+        rolling = (rolling + key) & 255
+    return bytes(out)
 
 
 def _moonsec_texts(functions):
@@ -396,7 +348,7 @@ def moonsec(source):
             for order in itertools.permutations("ICFN"):
                 for tags in itertools.permutations(range(7), 3):
                     try:
-                        functions = _moonsec_parse(attempt, order, tags)
+                        functions = _function_tree(attempt, order, tags)
                     except (Bad, struct.error, RecursionError):
                         continue
                     size = sum(len(c) for f in functions for c in f)

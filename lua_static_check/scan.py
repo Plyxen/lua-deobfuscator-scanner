@@ -51,6 +51,12 @@ class Report:
         self.blind = []       # why parts of the script could not be checked
 
     @property
+    def mostly(self):
+        """True when the parts that could not be checked are small."""
+        return bool(self.blind) and all(r.complete or r.mostly for r in self.protectors) and \
+            len(self.blind) == sum(not r.complete for r in self.protectors)
+
+    @property
     def level(self):
         for level in (HIGH, MEDIUM, INFO):
             if any(key[0] == level for key in self.hits):
@@ -85,7 +91,9 @@ def scan(source):
         report.protectors.append(result)
         layers.append("\n".join(result.texts))
         if not result.complete:
-            report.blind.append(f"{result.protector}: only partly readable")
+            report.blind.append(f"{result.protector}: " + (
+                "nearly all of its text was read, but not the order of its steps" if result.mostly
+                else "only partly readable"))
     if source[:4] == b"\x1bLua" or source[:3] == b"\x1bLJ":
         report.blind.append("compiled Lua: only its text was searched")
     text = report.text = "\n".join(layers)
