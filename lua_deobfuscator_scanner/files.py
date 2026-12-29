@@ -47,6 +47,9 @@ OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar", "iso"}
 NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER",
                                 "JAVA CLASS", "OFFICE FILE"}
 
+#: Every byte that text is made of: all but the control characters.
+_USUAL = bytes({*b"\t\n\v\f\r", *range(32, 256)} - {127})
+
 
 def kind(data):
     for magic, name in MAGIC:
@@ -66,7 +69,19 @@ def kind(data):
         return "LUAU BYTECODE"
     if utf16(data):
         return "text"
-    return "binary" if b"\0" in data[:4000] else "text"
+    return "binary" if _is_binary(data[:4000]) else "text"
+
+
+def _is_binary(start):
+    """A few odd bytes do not make a script binary: Lua allows them in its texts, and one would be enough to hide it.
+    Other formats show them at once, in their first bytes."""
+    return b"\0" in start and (_odd(start[:16]) > 3 or _odd(start) * 20 > len(start))
+
+
+def _odd(data):
+    """How many bytes are not text."""
+    text = data.decode("utf-8", "ignore").encode()
+    return len(data) - len(text) + len(text.translate(None, _USUAL))
 
 
 def utf16(data):

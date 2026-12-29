@@ -34,7 +34,7 @@ def _read(path):
         elif files.kind(entry.data) != "binary" and (
                 files.kind(entry.data) not in files.NOT_SCRIPTS or files.kind(entry.data) in (*report.PROGRAMS, "OFFICE FILE")):
             found[entry.name.replace("\\", "/")] = entry.data
-        elif entry.name.lower().endswith((".lua", ".luac", ".ljbc", *scan.OTHER_SCRIPTS)):
+        elif entry.name.lower().endswith(report.SCRIPTS):
             problems[entry.name] = "unknown binary data"
     return found, problems
 

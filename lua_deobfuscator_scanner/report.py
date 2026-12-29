@@ -82,7 +82,7 @@ PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER")
 
 
 #: Files with these endings are named when they hold unknown data.
-SCRIPTS = (".lua", ".ljbc", ".luac", *scanner.OTHER_SCRIPTS)
+SCRIPTS = (".lua", ".ljbc", ".luac", ".txt", *scanner.OTHER_SCRIPTS)  # scripts are often shared as .txt
 
 
 def verdict(report):
