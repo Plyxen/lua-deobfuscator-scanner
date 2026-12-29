@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import gzip
 import importlib.util
 import io
 import lzma
@@ -15,7 +16,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_decode_check import bytecode, calc, carriers, cli, files, fold, luatext, pe, prometheus, python, report, scan, scramble, tricks, unpack
+from lua_decode_check import bytecode, calc, carriers, cli, files, fold, jsrun, luatext, pe, prometheus, psrun, python, report, scan, scramble, tricks, unpack, watch
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -455,6 +456,127 @@ class Tricks(unittest.TestCase):
                                  ("bat", "set a=%a%%a%xx\n" * 3000), ("vb", "#@~^AAAAAA==" * 50000), ("web", "<script " * 50000)):
             tricks.undo(source, language)
         self.assertLess(time.time() - started, 30)
+
+
+class Imitations(unittest.TestCase):
+    """What JavaScript and PowerShell files do with their texts in loops and functions."""
+
+    JAVASCRIPT = (
+        ('var o="",k=[98,96,109,98];for(var i=0;i<k.length;i++){o+=String.fromCharCode(k[i]^1)} new ActiveXObject("WScript.Shell").Run(o)', "new ActiveXObject(WScript.Shell).Run(calc)"),
+        ('function d(s){var r="";for(let i=0;i<s.length;i+=2)r+=String.fromCharCode(parseInt(s.substr(i,2),16));return r} require(d("6368696c645f70726f63657373")).exec(d("63616c63"))',
+         "require(child_process).exec(calc)"),
+        ('eval(atob("Zigi") + "ca" + "lc\\")")', "f(calc)"), ('new Function("a", "go(a + \'lc\')")("ca")', "go(calc)"), ('setTimeout("go(\'ca\' + \'lc\')", 10)', "go(calc)"),
+        ('if (process.platform === "win32") { run("ca" + "lc") } else { run("s" + "h") }', "run(calc)"), ('if (x) { run("ca" + "lc") } else { run("s" + "h") }', "run(sh)"),
+        ('while (true) { ping("ca" + "lc") }', "ping(calc)"), ('function never() { go("ca" + "lc") }', "go(calc)"), ('fs.readFile("a", function (e, d) { send("ca" + "lc", d) })', "send(calc, ?)"),
+        ('class A { x = "ca"; m() { return this.x + "lc" } } class B extends A {} go(new B().m())', "go(calc)"), ('const { a, b: [c] } = { a: "ca", b: ["lc"] }; go(`${a}${c}`)', "go(calc)"),
+        ('var s = "1|0".split("|"), i = 0; while (!![]) { switch (s[i++]) { case "0": go("lc"); continue; case "1": go("ca"); continue; } break; }', "go(ca)\ngo(lc)"),
+        ('try { throw "ca" } catch (e) { go(e + "lc") } finally { go("x") }', "go(calc)"), ('go(["c", "a", "lc"].map(x => x).filter(x => x).join(""))', "go(calc)"),
+        ('go([]["filter"]["constructor"]("return \'ca\' + \'lc\'")())', "go(calc)"), ('go(Buffer.from("Y2FsYw==", "base64").toString())', "go(calc)"),
+        ("go('calc'.replace(/(c)a/, '$1o'), 7 % 4, -7 % 4, 1 / 4, 0x10 >>> 1, ~5, (255).toString(16), [1, [2, 3]] + '')", "go(colc, 3, -3, 0.25, 8, -6, ff, 1,2,3)"))
+    POWERSHELL = (
+        ("$b = 64,66,79,64; $o = ''; for ($i = 0; $i -lt $b.Length; $i++) { $o += [char]($b[$i] -bxor 0x23) }; go $o", "go calc"),
+        ("function d($h) { $o = ''; for ($i = 0; $i -lt $h.Length; $i += 2) { $o += [char][Convert]::ToInt32($h.Substring($i, 2), 16) }; return $o }\ngo (d '63616c63')", "go calc"),
+        ("foreach ($c in 'c','a','lc') { $o = \"$o$c\" }\n&('i' + 'ex') \"go $o\"", "go {$o}calc"), ("$i = 0; while ($true) { $i++; Start-Sleep 5; go \"calc$i\" }", "go calc1"),
+        ("if ($env:USERNAME -eq 'x') { go 'ca' } else { go ('ca' + 'lc') }", "go calc"), ("function never($p) { go ('ca' + 'lc') $p }", "go calc $p"),
+        ("sal z ('i' + 'ex'); z ('go ' + 'calc')", "go calc"), ("[scriptblock]::Create('go ca' + 'lc').Invoke()", "go calc"), ("& (gcm *ke-e*) 'go calc'", "go calc"),
+        ("try { throw 'x' } catch { go ('ca' + 'lc') }", "go calc"), ("$h = @{ a = 'ca'; b = 'lc' }; go ($h.a + $h['b'])", "go calc"), ("$a, $b = 'ca', 'lc'; go \"$a$($b)\"", "go calc"),
+        ("$k = 'ab'; $d = [Convert]::FromBase64String('AgMNAQ=='); go (-join (0..3 | % { [char]($d[$_] -bxor [byte][char]$k[$_ % 2]) }))", "go calc"),
+        ("$c = switch (2) { 1 { 'no' } 2 { 'calc' } default { 'x' } }; go $c", "go calc"), ("(New-Object Net.WebClient).('Down' + 'loadString')('calc')", "New-Object Net.WebClient.DownloadString(calc)"))
+
+    def test_javascript(self):
+        for source, expected in self.JAVASCRIPT:
+            lines, whole, solved = jsrun.undo(source)
+            self.assertIn(expected, "\n".join(lines), source)
+            self.assertTrue(whole and solved, source)
+
+    def test_powershell(self):
+        for source, expected in self.POWERSHELL:
+            lines, whole = psrun.undo(source)
+            self.assertIn(expected, "\n".join(lines), source)
+            self.assertTrue(whole, source)
+
+    def test_packed_powershell(self):
+        code = b"$a = 'ca' + 'lc'; go $a"
+        packer = zlib.compressobj(9, 8, -15)
+        for name, data in (("Deflate", packer.compress(code) + packer.flush()), ("Gzip", gzip.compress(code))):
+            source = ("$s = New-Object IO.MemoryStream(,[Convert]::FromBase64String('" + base64.b64encode(data).decode() + "')); iex (New-Object IO.StreamReader("
+                      f"New-Object IO.Compression.{name}Stream($s, [IO.Compression.CompressionMode]::Decompress))).ReadToEnd()")
+            self.assertIn("go calc", psrun.undo(source)[0])
+
+    @staticmethod
+    def obfuscated(texts, locked, turn):
+        """A file as javascript-obfuscator writes it: a list of texts that is turned to its right place first."""
+        swapped = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+        def lock(text, key):
+            order, j, out = list(range(256)), 0, ""
+            for i in range(256):
+                j = (j + order[i] + ord(key[i % len(key)])) % 256
+                order[i], order[j] = order[j], order[i]
+            i = j = 0
+            for c in text:
+                i = (i + 1) % 256
+                j = (j + order[i]) % 256
+                order[i], order[j] = order[j], order[i]
+                out += chr(ord(c) ^ order[(order[i] + order[j]) % 256])
+            return base64.b64encode(out.encode()).decode().rstrip("=").translate(swapped)
+
+        keys = [f"k{i}#" for i in range(len(texts))]
+        items = [lock(t, k) if locked else t for t, k in zip(texts, keys)]
+        items = items[-turn:] + items[:-turn]
+
+        def use(i):
+            return f"_0x1a2b(0x{i + 0x64:x}{', ' + repr(keys[i]) if locked else ''})"
+        rc4 = ("var _0x11aa=function(_0x1){var _0x2='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=';var _0x3='',_0x4='';for(var _0x5=0x0,_0x6,_0x7,_0x8=0x0;"
+               "_0x7=_0x1['charAt'](_0x8++);~_0x7&&(_0x6=_0x5%0x4?_0x6*0x40+_0x7:_0x7,_0x5++%0x4)?_0x3+=String['fromCharCode'](0xff&_0x6>>(-0x2*_0x5&0x6)):0x0){"
+               "_0x7=_0x2['indexOf'](_0x7);}for(var _0x9=0x0,_0xa=_0x3['length'];_0x9<_0xa;_0x9++){_0x4+='%'+('00'+_0x3['charCodeAt'](_0x9)['toString'](0x10))['slice'](-0x2);}"
+               "return decodeURIComponent(_0x4);};var _0x22bb=function(_0x1,_0x2){var _0x3=[],_0x4=0x0,_0x5,_0x6='';_0x1=_0x11aa(_0x1);var _0x7;for(_0x7=0x0;_0x7<0x100;_0x7++){"
+               "_0x3[_0x7]=_0x7;}for(_0x7=0x0;_0x7<0x100;_0x7++){_0x4=(_0x4+_0x3[_0x7]+_0x2['charCodeAt'](_0x7%_0x2['length']))%0x100,_0x5=_0x3[_0x7],_0x3[_0x7]=_0x3[_0x4],_0x3[_0x4]=_0x5;}"
+               "_0x7=0x0,_0x4=0x0;for(var _0x8=0x0;_0x8<_0x1['length'];_0x8++){_0x7=(_0x7+0x1)%0x100,_0x4=(_0x4+_0x3[_0x7])%0x100,_0x5=_0x3[_0x7],_0x3[_0x7]=_0x3[_0x4],_0x3[_0x4]=_0x5,"
+               "_0x6+=String['fromCharCode'](_0x1['charCodeAt'](_0x8)^_0x3[(_0x3[_0x7]+_0x3[_0x4])%0x100]);}return _0x6;};" if locked else "")
+        return (f"function _0x1a2b(_0x3,_0x4){{var _0x5=_0x9f9f();return _0x1a2b=function(_0x6,_0x7){{_0x6=_0x6-0x64;var _0x8=_0x5[_0x6];{rc4}"
+                f"return {'_0x22bb(_0x8,_0x7)' if locked else '_0x8'};}},_0x1a2b(_0x3,_0x4);}}"
+                f"(function(_0x3,_0x4){{var _0x5=_0x3();while(!![]){{try{{var _0x6=-parseInt({use(0)})/0x1+parseInt({use(1)})/0x2*(-parseInt({use(2)})/0x3);"
+                "if(_0x6===_0x4)break;else _0x5['push'](_0x5['shift']());}catch(_0x7){_0x5['push'](_0x5['shift']());}}}(_0x9f9f,-0x7));"
+                f"require({use(3)})[{use(4)}]({use(5)});function _0x9f9f(){{var _0x3={items!r};_0x9f9f=function(){{return _0x3;}};return _0x9f9f();}}"
+                + "".join(f"var _0x{i:04x}=0x0;" for i in range(30)))
+
+    def test_javascript_obfuscator(self):
+        texts = ["3abc", "4def", "6ghi", "child_process", "exec", "calc.exe /c start", *(f"more text {i}" for i in range(20))]
+        for locked in (False, True):
+            source = self.obfuscated(texts, locked, 11)
+            self.assertNotIn("child_process", source if locked else "")
+            lines, whole, solved = jsrun.undo(source)
+            self.assertIn('require(child_process).exec("calc.exe /c start")', lines)
+            self.assertTrue(whole and solved)
+            found = scan.scan(source.encode(), "a.js")
+            openly = scan.scan(b'require("child_process").exec("calc.exe /c start");', "a.js")
+            self.assertEqual((found.level, found.blind, set(found.hits)), (openly.level, [], set(openly.hits)))
+        broken = source.replace("-0x7));", "-0x8));")  # now no order of the list is right
+        self.assertTrue(scan.scan(broken.encode(), "a.js").blind)
+
+    def test_nothing_real_can_be_reached(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "made.txt").replace("\\", "/")
+            for undo, source in ((jsrun.undo, f'require("fs").writeFileSync("{path}", "x"); new ActiveXObject("Scripting.FileSystemObject").CreateTextFile("{path}")'),
+                                 (jsrun.undo, "import('os'); __import__('os').system('x'); constructor.constructor('return process')().exit(); this.__class__.__init__.x('y')"),
+                                 (psrun.undo, f"Set-Content '{path}' 'x'; [IO.File]::WriteAllText('{path}', 'x'); 'x' > '{path}'; cmd /c \"echo x > {path}\""),
+                                 (psrun.undo, "'a'.__class__.__init__('x'); [os]::system('x'); $x.__dict__; do_exit; c_powershell 'x'")):
+                with mock.patch("builtins.open", side_effect=AssertionError), mock.patch("os.system", side_effect=AssertionError), \
+                        mock.patch("subprocess.Popen", side_effect=AssertionError):
+                    self.assertTrue(undo(source)[0])
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_it_always_ends(self):
+        started = time.time()
+        for undo, sources in (
+                (jsrun.undo, ('s="ab";while(1){s+=s}', "a=[];a[90000]=1;for(;;)b=a+''", "function f(){f();f()}f()", "(" * 20000, "!" * 50000 + "1", "x=/[" * 20000, 's="s=s+s;eval(s)";eval(s)',
+                              'x="a".repeat(1e6);for(;;)x.match(/a.*b/)', "a=[];a.push(a);a+''", "x=" + "+".join(['"a"'] * 50000))),
+                (psrun.undo, ('$a="ab";while(1){$a+=$a}', "function f{f;f};f", "(" * 20000, "{" * 20000, "@'\n" * 20000, "$a=1;while(1){$a*=9999999}", "$a='ab'*2000000;while(1){$b=$a -replace 'a','b'}",
+                              "$a=@{};$a.a=$a;\"$a\"", "$x=" + "+".join(["'a'"] * 50000)))):
+            for source in sources:
+                undo(source)
+        self.assertLess(time.time() - started, 60)
 
 
 class Rules(unittest.TestCase):
@@ -1175,6 +1297,28 @@ class CommandLine(unittest.TestCase):
         code, out, _ = self.run_cli("list", self.folder)
         self.assertEqual(code, 0)
         self.assertRegex(out, r"WINDOWS PROGRAM\s+fake\.lua\s+<-- look at this")
+
+    def test_watch(self):
+        folder = os.path.join(self.folder, "in")
+        os.mkdir(folder)
+        self.write(os.path.join("in", "old.lua"), b"os.execute('x')")
+        watcher = watch.Watcher(folder)
+        self.write(os.path.join("in", "new.lua"), b"os.execute('x')")
+        self.write(os.path.join("in", "half.lua.crdownload"), b"x")
+        self.assertEqual(watcher.look(), [])  # it can still be growing
+        self.assertEqual([os.path.basename(path) for path in watcher.look()], ["new.lua"])
+        os.replace(os.path.join(folder, "half.lua.crdownload"), os.path.join(folder, "done.lua"))
+        os.remove(os.path.join(folder, "new.lua"))
+        self.assertEqual([len(watcher.look()) for _ in range(3)], [0, 1, 0])
+
+        rounds = iter([lambda: self.write(os.path.join("in", "bad.lua"), b"os.execute('x')"), lambda: self.write(os.path.join("in", "fine.lua"), b"print(5)")])
+        with mock.patch("time.sleep", lambda seconds: next(rounds, lambda: None)()):
+            code, out, _ = self.run_cli("watch", folder, "--looks", "4")
+        self.assertEqual(code, 0)
+        self.assertIn("LOOK AT THIS: bad.lua\n    READ IT FIRST\n        - starts programs (os.execute)", out)
+        self.assertIn("fine.lua: Nothing bad found", out)
+        self.assertNotIn("old.lua", out)
+        self.assertEqual(self.run_cli("watch", os.path.join(folder, "missing"))[0], 2)
 
     def test_compare(self):
         def folder(name, content):

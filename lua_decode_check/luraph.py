@@ -6,6 +6,7 @@ through the whole file; only its multiplier changes, once per function. All of t
 from the data alone.
 """
 import collections
+import re
 import unicodedata
 
 _TEXT = bytes([9, 10, 13, *range(32, 127)])
@@ -23,7 +24,7 @@ def _xor(left, right):
 def readable(data):
     if not data.translate(None, _TEXT):
         return True
-    if max(data) < 128:
+    if data.isascii():
         return not data.translate(None, _ODD)
     try:
         text = data.decode("utf-8")
@@ -60,6 +61,17 @@ class _Key:
         return self.lay(data[1:], self.at[data[0]] + 1) if data else b""
 
 
+def _mixed(tally):
+    """For each of the 256 values: the sum of ``tally[v ^ value] * _WEIGHT[v]``, with a Walsh-Hadamard transform."""
+    for _ in range(8):
+        left, right = tally[::2], tally[1::2]
+        tally = [a + b for a, b in zip(left, right)] + [a - b for a, b in zip(left, right)]
+    return tally
+
+
+_WEIGHTS = _mixed(_WEIGHT)
+_TOP = bytes(v >> 5 for v in range(256))
+
 MAX_WORK = 20_000_000    # places looked at when searching for lists
 
 _all_keys = {}
@@ -74,13 +86,12 @@ def _second_keys():
 def _narrow(samples, pairs, count, size, keep):
     """Keep the keys that leave the top three bits of the text looking like text."""
     keys, scored = _second_keys(), []
+    starts = [sample[0] for sample in samples[:count]]
+    data = b"".join(sample[1:size] for sample in samples[:count])
     for pair in pairs:
-        key, tally = keys[pair], [0] * 8
-        for sample in samples[:count]:
-            start = key.at[sample[0]] + 1
-            for v in _xor(sample[1:size], key.values[start:start + size - 1]):
-                tally[v >> 5] += 1
-        tally.sort()
+        at, values = keys[pair].at, keys[pair].values
+        text = _xor(data, b"".join([values[at[v] + 1:at[v] + size] for v in starts])).translate(_TOP)
+        tally = sorted(map(text.count, range(8)))
         scored.append((tally[-1] + tally[-2] + tally[-3] / 2, pair))
     scored.sort(reverse=True)
     return [pair for _, pair in scored[:keep]]
@@ -94,12 +105,12 @@ def _solve(samples):
     keys, best = _second_keys(), (-9, None)
     pairs = _narrow(samples, _narrow(samples, keys, 5, 5, 1500), 20, 6, 60)
     for pair in pairs:
-        tally = collections.Counter(b"".join(keys[pair].own(s[:300]) for s in samples))
-        size = sum(tally.values())
-        for mixed in range(256):
-            score = sum(_WEIGHT[v ^ mixed] * n for v, n in tally.items()) / size
-            if score > best[0]:
-                best = score, (*pair, mixed)
+        text = b"".join(keys[pair].own(s[:300]) for s in samples)
+        scores = _mixed([a * b for a, b in zip(_mixed([*map(text.count, range(256))]), _WEIGHTS)])
+        mixed = max(range(256), key=scores.__getitem__)
+        score = scores[mixed] / 256 / len(text)
+        if score > best[0]:
+            best = score, (*pair, mixed)
     return best[0], _Key(*best[1])
 
 
@@ -279,15 +290,23 @@ def _marker(data, add):
             places.append((pos, size))
             if len(places) == 400:
                 break
+    is_text = [bytes(48 + ((v ^ other) in _TEXT) for v in range(256)) for other in range(256)]
     for mul in _MULS:
         key = _Key(mul, add)
+        # for each byte: the places in the order where the key makes text of it, as the bits of a number
+        order = key.values[263::-1]
+        good = [int(order.translate(table), 2) for table in is_text]
         for pos, size in places:
             tail = data[pos + size - 3:pos + 5 + size]
             body = data[pos + 5:pos + 5 + size]
-            for start in range(256):
-                at = start + size - 8 & 255
-                if _xor(tail, key.values[at:at + 8]).translate(None, _TEXT):
-                    continue
+            fits = (1 << 256) - 1
+            for i, v in enumerate(tail):
+                fits &= good[v] >> i
+            starts = []
+            while fits:
+                starts.append((fits & -fits).bit_length() - 1 - size + 8 & 255)
+                fits &= fits - 1
+            for start in sorted(starts):
                 text = key.lay(body, start)
                 junk = next((j for j in range(16) if not text[j:].translate(None, _TEXT)), None)
                 if junk is not None:
@@ -359,7 +378,14 @@ def _lists13(reader, hits, offsets):
         work += len(data)
         if work > MAX_WORK:
             return best
+        # the highest byte of the number can only have a few values, so look for those
+        high = range(max(0, offset + 1 >> 24), min(255, offset + len(data) // 2 >> 24) + 1)
+        fits = re.compile(b"(?=...[" + b"".join(b"\\x%02x" % v for v in high) + b"])", re.S) if high else None
         while pos < last:
+            match = fits.search(data, pos) if fits else None
+            if not match or match.start() >= last:
+                break
+            pos = match.start()
             count = int.from_bytes(data[pos:pos + 4], "little") - offset
             if not 0 < count < len(data) // 2 or data[pos + 4] & 3 != 1:
                 pos += 1

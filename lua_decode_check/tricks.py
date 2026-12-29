@@ -10,6 +10,8 @@ import re
 import warnings
 import zlib
 
+from . import jsrun, psrun
+
 MAX_WORK = 30_000_000    # letters put together in one file
 MAX_TEXT = 3_000_000     # length of one text
 MAX_LIST = 200_000
@@ -792,12 +794,33 @@ def _batch(code, budget):
 _BLOCK = re.compile(r"<script\b([^>]{0,1000})>(.*?)(?:</script|\Z)", re.I | re.S)
 _SHELL = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*", re.I)
 _CODE = re.compile(r"[+&(]\s*['\"]|\bchr\w*\s*\(|\[char|fromcharcode|`|-join|-f\b|reverse|replace|base64|\^|%\w+%", re.I)
-_SCRAMBLED = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
+_SCRAMBLED = re.compile(r"_0x[0-9a-f]{4,6}\b")
+MAX_SCRIPT = 1_500_000   # longer JavaScript is only looked at piece by piece
+#: Without any of these a script does not hide much, and working it out would only take time.
+_WORTH_IT = re.compile(r"_0x[0-9a-f]{4}|charCodeAt|fromCharCode|\batob\b|unescape|base64|\beval\b|\bFunction\s*\(|ActiveXObject|WScript|child_process|"
+                       r"\.reverse\(\)|\]\.join\(|parseInt\([^()]{1,60},\s*(?:16|0x10|36|2)\)")
+
+_WORTH_IT_PS = re.compile(r"-bxor|\[char|\[scriptblock|\biex\b|invoke-expression|frombase64|-join|-f\b|reverse|[&.]\s*\(|\.invoke|replace|`\w|['\"]\s*\+|split|enc", re.I)
 
 
-def undo(code, language, budget=None, depth=0):
-    """Texts that only show once the hidden parts of ``code`` are undone."""
+def _work_out(code, language, budget, trouble):
+    """What a whole JavaScript or PowerShell file does with its texts, also those from loops and functions."""
+    if language == "ps":
+        return psrun.undo(code, budget)[0] if len(code) <= MAX_SCRIPT and _WORTH_IT_PS.search(code) else []
+    scrambled = len(set(_SCRAMBLED.findall(code[:3_000_000]))) >= 25
+    if len(code) > MAX_SCRIPT or not _WORTH_IT.search(code):
+        lines, whole, solved = [], not scrambled, True
+    else:
+        lines, whole, solved = jsrun.undo(code, budget)
+    if scrambled and not (whole and solved):
+        trouble.append("it was scrambled with javascript-obfuscator or something like it, and only some of its text could be read")
+    return lines
+
+
+def undo(code, language, budget=None, depth=0, trouble=None):
+    """Texts that only show once the hidden parts of ``code`` are undone. ``trouble`` gets the reasons why some stay hidden."""
     budget = budget if budget is not None else [MAX_WORK]
+    trouble = trouble if trouble is not None else []
     found = []
     if "#@~^" in code:
         for plain in encoded(code):
@@ -806,7 +829,7 @@ def undo(code, language, budget=None, depth=0):
         kept = "js"
         for match in _BLOCK.finditer(code):
             kept = "vb" if re.search(r"vbs", match[1], re.I) else "js" if re.search(r"javascript|jscript", match[1], re.I) else kept
-            found += undo(match[2], kept, budget, depth)
+            found += undo(match[2], kept, budget, depth, trouble)
         return found
     made = []
     if language == "bat":
@@ -822,16 +845,13 @@ def undo(code, language, budget=None, depth=0):
     except _ERRORS:
         pass
     found += ["\n".join(reader.lines)] if reader.lines else []
+    if language in ("js", "ps") and depth < 2:
+        lines = _work_out(code, language, None, trouble)
+        found += ["\n".join(lines)] if lines else []
+        reader.made += [line for line in lines if language == "js" and _SHELL.search(line)]
     if depth < MAX_NESTED:
         for text in dict.fromkeys(reader.made):
             shell = _SHELL.search(text)
             if budget[0] > 0 and (shell or _CODE.search(text)):
                 found += undo(text, "ps" if shell else language, budget, depth + 1)
     return found
-
-
-def left(code, language):
-    """Why a script stays partly unread, or None."""
-    if language == "js" and len(set(_SCRAMBLED.findall(code[:3_000_000]))) >= 25:
-        return "it was scrambled with javascript-obfuscator or something like it, and only some of its text could be read"
-    return None

@@ -207,10 +207,10 @@ def _decoded(source):
                         for line in _JOIN.sub(b"\0", source).split(b"\n") if b"\0" in line)
 
 
-def _undone(code, ending, layers):
+def _undone(code, ending, layers, trouble):
     """What shows once the tricks of a PowerShell, batch, VBScript or JavaScript file are undone."""
     language = tricks.LANGUAGES[ending]
-    found = tricks.undo(code.decode("utf-8", "replace"), language)
+    found = tricks.undo(code.decode("utf-8", "replace"), language, trouble=trouble)
     for text in dict.fromkeys(layers[2:]):  # what was written as base64 and the like
         found += tricks.undo(text, "ps" if language == "bat" else language)
     return found + [text for piece in found for text in _decoded(piece.encode("utf-8", "replace")) if text]
@@ -251,7 +251,57 @@ def _must_have(tree):
     return best
 
 
+def _reach(tree, texts):
+    """How far into a match one of ``texts`` can start at most, or None when that is not known."""
+    before, run, best = 0, "", None
+    for item in [*tree, (None, None)]:
+        kind, value = str(item[0]), item[1]
+        if kind == "LITERAL":
+            run += chr(value).lower()
+            continue
+        if run in texts and texts == {run}:
+            return before
+        before, run = before + len(run), ""
+        inner = {"SUBPATTERN": lambda: [value[-1]], "BRANCH": lambda: value[1]}.get(kind)
+        if inner and _must_have([item]) == texts:
+            far = [_reach(part, _must_have(part)) for part in inner()]
+            return None if None in far else before + max(far)
+        width = 0 if kind == "None" else _parser.SubPattern(tree.state, [item]).getwidth()[1]
+        if width > 60:
+            return best
+        before += width
+    return best
+
+
 _needed = {}
+_far = {}
+MAX_PLACES = 60_000    # above this, searching for the whole pattern is as fast
+SHORT = 100_000        # and in shorter texts too
+
+
+def _matches(pattern, text, small):
+    """Everything that ``pattern`` finds. It is only tried around the texts that it needs, which gives the same."""
+    texts = _needed[pattern]
+    if pattern not in _far:
+        _far[pattern] = _reach(_parser.parse(pattern.pattern, pattern.flags & ~re.UNICODE), texts) if texts else None
+    far = _far[pattern]
+    if far is None or len(text) != len(small) or len(text) < SHORT:
+        return [m[0] for m in pattern.finditer(text)]
+    places = set()
+    for word in texts:
+        at = small.find(word)
+        while at >= 0:
+            places.update(range(max(0, at - far), at + 1))
+            if len(places) > MAX_PLACES:
+                return [m[0] for m in pattern.finditer(text)]
+            at = small.find(word, at + 1)
+    found, end = [], 0
+    for at in sorted(places):
+        match = pattern.match(text, at) if at >= end else None
+        if match:
+            found.append(match[0])
+            end = match.end()
+    return found
 
 
 def _can_match(pattern, small):
@@ -269,7 +319,7 @@ def _find(rules, text):
     for level, name, pattern in rules:
         if not _can_match(pattern, small):
             continue
-        counter = collections.Counter(m[0] for m in pattern.finditer(text))
+        counter = collections.Counter(_matches(pattern, text, small))
         if counter:
             found.setdefault((level, name), collections.Counter()).update(counter)
     return found
@@ -371,10 +421,8 @@ def scan(source, name=""):
         if other:
             layers = _layers(code)
             if ending in tricks.LANGUAGES:
-                undone = _undone(code, ending, layers)
+                undone = _undone(code, ending, layers, report.blind)
                 layers += undone
-                why = tricks.left(layers[0], tricks.LANGUAGES[ending])
-                report.blind += [why] if why else []
         else:
             layers, inner, left = _lua(code, opened)
             report.blind += left

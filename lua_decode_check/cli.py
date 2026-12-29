@@ -4,8 +4,9 @@ import collections
 import os
 import re
 import sys
+import time
 
-from . import __version__, compare, files, report, scan as scanner
+from . import __version__, compare, files, report, scan as scanner, watch
 from .luatext import safe, unescape
 from .pe import PE, NotPE
 from .unpack import unpack
@@ -323,6 +324,50 @@ def cmd_compare(args):
     return 1 if worse else 0
 
 
+def cmd_watch(args):
+    folder = args.folder or os.path.join(os.path.expanduser("~"), "Downloads")
+    if not os.path.isdir(folder):
+        print(f"There is no folder {safe(folder)}", file=sys.stderr)
+        return 2
+
+    def look(path):
+        name = safe(os.path.relpath(path, folder))
+        try:
+            checked, skipped = report.check(path)
+        except Exception as error:  # one file must not end the watching
+            print(f"\a{_now()}  NOT CHECKED: {name}\n    - {type(error).__name__}: {safe(str(error))}", flush=True)
+            return
+        fine = (report.FINE, report.SMALL)
+        bad = [item for item in checked if item.verdict not in fine]
+        unread = [entry for entry in skipped if not entry.same_as]
+        if not bad and not unread:
+            what = checked[0].verdict if len(checked) == 1 else f"{len(checked)} files, nothing bad found" if checked else "not a kind of file that is checked"
+            print(f"{_now()}  {name}: {what}", flush=True)
+            return
+        loud = any(item.verdict in (report.READ, report.PROGRAM) for item in bad)
+        print(("\a" if loud else "") + f"\n{_now()}  LOOK AT THIS: {name}" if loud else f"\n{_now()}  {name}")
+        for item in bad[:20]:
+            print(f"    {item.verdict}" + (f": {safe(item.name)}" if len(checked) > 1 else ""))
+            for reason in item.reasons:
+                print(f"        - {reason.replace('`', '')}")
+        for entry in unread[:20]:
+            print(f"    NOT CHECKED: {safe(entry.name)} ({safe(entry.problem)})")
+        if len(bad) > 20 or len(unread) > 20:
+            print("    ... and more. Use 'check' on this file to see all of it.")
+        print(flush=True)
+
+    print(f"Watching {safe(folder)}. New files are checked, never run. Close this window or press Ctrl+C to stop.\n", flush=True)
+    try:
+        watch.watch(folder, look, args.every, args.looks)
+    except KeyboardInterrupt:
+        print("Stopped.")
+    return 0
+
+
+def _now():
+    return time.strftime("%H:%M:%S")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lua-decode-check",
@@ -369,6 +414,12 @@ def main(argv=None):
     p.add_argument("new", help="the new file or folder")
     p.add_argument("--jobs", type=int, help="files to check at the same time")
     p.set_defaults(run=cmd_compare)
+
+    p = commands.add_parser("watch", help="check every new file in a folder until you stop it")
+    p.add_argument("folder", nargs="?", help="the folder; without it, your Downloads")
+    p.add_argument("--every", type=float, default=watch.EVERY, help="seconds between two looks")
+    p.add_argument("--looks", type=int, help="stop after this many looks")
+    p.set_defaults(run=cmd_watch)
 
     p = commands.add_parser("unpack", help="open protected scripts and hidden files")
     p.add_argument("file")

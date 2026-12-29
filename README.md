@@ -27,6 +27,7 @@ python -m lua_decode_check decode <folder or file> [-o <new folder>]
 python -m lua_decode_check show   <folder or file> "<search pattern>"
 python -m lua_decode_check scan   <folder or file> [--all]
 python -m lua_decode_check compare <old file or folder> <new file or folder>
+python -m lua_decode_check watch  [<folder>]
 python -m lua_decode_check list   <folder or file>
 python -m lua_decode_check unpack <script> [-o <new folder>]
 python -m lua_decode_check pe     <dll or exe>
@@ -40,6 +41,7 @@ python -m lua_decode_check pe     <dll or exe>
 | `show` | Prints the lines around a search hit, so you can read them yourself |
 | `scan` | All findings as a technical list |
 | `compare` | Shows what a script can do after an update that it could not do before, such as new web addresses |
+| `watch` | Checks every new file in a folder (your Downloads if you name none) until you stop it. Double-clicking `Watch Downloads.py` does the same |
 | `list` | Shows each file's real type, such as a program renamed to `.lua` |
 | `unpack` | Opens one script and saves its data, text and hidden files |
 | `pe` | Lists what a DLL or program imports and what that lets it do |
@@ -70,6 +72,10 @@ could reach a file, a program, the web or a game. Scripts packed inside scripts 
 In PowerShell, batch, VBScript and JavaScript files, commands that were taken apart are put together again:
 `&('i'+'ex')`, `p^ow%x%ershell`, `Chr(87) & "Script.Shell"`, lists of numbers, text that is reversed, replaced or packed,
 and files that Windows encoded (`.vbe`, `.jse`). A command that only shows up this way is a finding of its own.
+
+JavaScript and PowerShell files also go through a small imitation of these languages, which works out their loops and
+functions, packed data, and scripts inside of scripts. That opens files from javascript-obfuscator. The imitation has no access
+to files, programs or the internet: what a script wants from outside, such as `x.Run("calc")`, is only written down.
 
 ## What it can open
 
@@ -121,8 +127,9 @@ number of real files, so other versions of these protectors may not open.
 - MSI, NSIS, Java and shortcuts were tried on real, harmless files. Office macros were tried on generated samples and
   the example in Microsoft's description of the format.
 - The tricks of PowerShell, batch, VBScript and JavaScript were tried on made-up examples, and 1,806 harmless files gave no
-  new alarm. Loops and functions of these scripts are not worked out. Scripts from javascript-obfuscator are marked as not
-  fully checked.
+  new alarm. Loops and functions are only worked out in JavaScript up to 1.5 MB and in PowerShell, within limits, and not
+  what is encrypted with AES. The reader for javascript-obfuscator was tried on three real files and on made-up ones. A file
+  where it does not get through is marked as not fully checked.
 - Prometheus was tried on generated samples and on the one example in its own documentation.
 - Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
 - Scripts are never run and archives are read without unpacking them to disk. The only program it starts
