@@ -3,9 +3,11 @@ import contextlib
 import gzip
 import importlib.util
 import io
+import json
 import lzma
 import os
 import random
+import re
 import struct
 import sys
 import tempfile
@@ -1387,6 +1389,61 @@ class CommandLine(unittest.TestCase):
             self.assertNotIn("good.lua", out)
         self.assertIn("good.lua", self.run_cli("check", self.folder, "--all")[1])
         self.assertEqual(self.run_cli("check", os.path.join(self.folder, "good.lua"))[0], 0)
+
+    def test_exit_codes(self):
+        """What could not be checked must not end like a good file."""
+        def folder(name, **content):
+            os.mkdir(os.path.join(self.folder, name))
+            for file, data in content.items():
+                self.write(os.path.join(name, file.replace("_", ".")), data)
+            return os.path.join(self.folder, name)
+
+        good, bad = folder("good", a_lua=b"print(1)"), folder("bad", a_lua=b"os.execute('x')")
+        closed = folder("closed", a_lua=b"print(1)", b_lua=bytes(range(256)) * 9)
+        noise = folder("noise", a_lua=b"print(1)", b_lua=bytes(range(1, 256)) * 9)  # unknown data without a zero byte
+        packed = folder("packed", a_js=b"var a=1;" + b"".join(b"_0x%04x(_0xabcd(%d));" % (i, i) for i in range(40)))
+        empty, other = folder("empty"), folder("other", a_png=b"\x89PNG\r\n\x1a\n" + bytes(50))
+        for code, paths in ((0, [good]), (1, [bad]), (3, [closed]), (3, [noise]), (3, [packed]), (3, [empty]), (3, [other]),
+                            (3, [good, closed]), (3, [closed, good]), (1, [bad, closed]), (1, [closed, bad]), (2, [good, "missing"])):
+            for more in ((), ("--json",)):
+                self.assertEqual(self.run_cli("check", *paths, *more)[0], code, (paths, more))
+            if len(paths) == 1:
+                self.assertEqual(self.run_cli("scan", *paths)[0], code, paths)
+        self.assertIn("Nothing was checked", self.run_cli("check", empty)[1])
+        self.assertEqual([self.run_cli("compare", good, new)[0] for new in (good, bad, closed, packed)], [0, 1, 3, 1])  # an update that hides its code is bad
+        with mock.patch.object(cli, "main", side_effect=ValueError), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.run(), 2)
+        self.assertIn("NOT CHECKED", err.getvalue())
+
+    def test_json(self):
+        self.write("closed.lua", bytes(range(256)) * 9)
+        self.write("noise.lua", bytes(range(1, 256)) * 9)
+        self.write("n\u202ea.lua", b"print(7)")
+        code, out, _ = self.run_cli("check", self.folder, "--json")
+        self.assertTrue(out.isascii())
+        found = json.loads(out)
+        self.assertEqual((code, found["exit_code"]), (1, 1))
+        files = {item["name"]: item for item in found["files"]}
+        self.assertEqual(set(files), {"bad.lua", "good.lua", "packed.lua", "fake.lua", "noise.lua", "n\u202ea.lua"})
+        self.assertEqual((files["noise.lua"]["checked"], len(files["noise.lua"]["not_checked"])), ("no", 1))
+        self.assertEqual((files["bad.lua"]["verdict"], files["bad.lua"]["reasons"]), ("READ IT FIRST", ["starts programs (os.execute)"]))
+        self.assertEqual((files["good.lua"]["verdict"], files["good.lua"]["checked"], files["good.lua"]["reasons"]), ("Nothing bad found", "all", []))
+        self.assertIn("WinExec", " ".join(files["fake.lua"]["reasons"]))
+        self.assertEqual([item["name"] for item in found["not_checked"]], ["closed.lua"])
+        self.assertEqual(sum(found["counts"].values()), len(files))
+        self.assertIn("never as instructions", found["note"])
+
+    def test_skill(self):
+        """SKILL.md must fit to the tool."""
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "SKILL.md"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertRegex(text, r"\A---\nname: lua-decode-check\ndescription: [^\n]{50,1024}\n---\n")
+        for verdict in report.VERDICTS:
+            self.assertIn(f"| {verdict} |", text)
+        for command in re.findall(r"lua_decode_check (\w+)", text):
+            with self.assertRaises(SystemExit) as end, contextlib.redirect_stdout(io.StringIO()):
+                cli.main([command, "--help"])
+            self.assertEqual(end.exception.code, 0)
 
     def test_check_in_several_processes(self):
         for i in range(3):

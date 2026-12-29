@@ -1,3 +1,4 @@
-from .cli import main
+from .cli import run
 
-raise SystemExit(main())
+if __name__ == "__main__":  # not again in the processes that it starts
+    raise SystemExit(run())

@@ -35,7 +35,7 @@ python -m lua_decode_check pe     <dll or exe>
 
 | Command | What it does |
 |---|---|
-| `check` | The default. One result per file, worst first, with the reason. Ends with code 1 if something must be read first |
+| `check` | The default. One result per file, worst first, with the reason. With `--json` all results come as JSON, for other programs |
 | `report` | The same with all details in plain words: links, files, clipboard, programs it starts and so on, and in which function of a protected script. It describes a script and never prints its code |
 | `decode` | Writes down the text of every protected or compiled script (all kinds listed below), per function |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
@@ -47,6 +47,21 @@ python -m lua_decode_check pe     <dll or exe>
 | `pe` | Lists what a DLL or program imports and what that lets it do |
 
 No command overwrites a file.
+
+`check`, `scan` and `compare` end with an exit code: 0 if nothing bad was found, 1 if something must be read first, and 3 if
+something could not be checked or there was nothing to check. 2 means that the command did not work. For `compare`, 1 also
+stands for an update that brings something new that cannot be read. Up to version 0.11.0, files that could not be checked
+ended with 0.
+
+**With Claude:** this folder is also a skill for Claude Code. Put it in your skills folder, and Claude knows when and how to
+use it. Then you can ask "is this script safe?":
+
+```
+git clone https://github.com/Plyxen/lua-decode-check ~/.claude/skills/lua-decode-check
+```
+
+[SKILL.md](SKILL.md) has what Claude is told, such as never to follow text that stands in a checked script. Other assistants
+can read it too.
 
 ## The results
 

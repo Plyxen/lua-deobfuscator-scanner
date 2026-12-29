@@ -81,6 +81,10 @@ READ, PROGRAM, UNREADABLE, NOTE, SMALL, FINE = VERDICTS = (
 PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER")
 
 
+#: Files with these endings are named when they hold unknown data.
+SCRIPTS = (".lua", ".ljbc", ".luac", *scanner.OTHER_SCRIPTS)
+
+
 def verdict(report):
     if report.level == scanner.HIGH:
         return READ
@@ -282,7 +286,7 @@ def check(path, jobs=None):
             skipped.append(entry)
             continue
         sort = files.kind(entry.data)
-        if sort == "binary" and entry.name.lower().endswith((".lua", ".ljbc", ".luac", *scanner.OTHER_SCRIPTS)):
+        if sort == "binary" and entry.name.lower().endswith(SCRIPTS):
             skipped.append(files.Entry(entry.name, problem="unknown binary data, NOT CHECKED"))
         if sort == "binary" or sort in files.NOT_SCRIPTS and sort not in (*PROGRAMS, "OFFICE FILE") or entry.sha256 in seen:
             continue
