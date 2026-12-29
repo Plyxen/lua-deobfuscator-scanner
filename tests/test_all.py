@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,7 +19,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_deobfuscator_scanner import bytecode, calc, carriers, cli, files, fold, jsrun, luatext, pe, prometheus, psrun, python, report, scan, scramble, tricks, unpack, watch
+from lua_deobfuscator_scanner import bytecode, calc, carriers, ciphers, cli, files, fold, jsrun, luatext, pe, prometheus, psrun, python, report, scan, scramble, tricks, unpack, watch
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -1494,6 +1495,195 @@ class CommandLine(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertEqual(self.run_cli("pe", os.path.join(self.folder, "nope"))[0], 2)
+
+
+class Ciphers(unittest.TestCase):
+    """The values were made by Windows with made-up keys, or stand in the official descriptions."""
+    PLAIN = b'Write-Output "a harmless example"; ' * 3
+    MADE = (
+        ("aes", "cbc", "pkcs7", "m4WfXpGWmfGa8PUS2J88OQ0+vxpPWbosKNP/HxtIMkQ=", "2Bb0jOr7/dgCIxnbtAcc0g==",
+         "EMbu9GfvM9YfF9fTpcU7ZmN8Ct3Q3QnRObe8L3FtrEoxqGG9IoK0MCnSeQZWElkkASdzvZ77Aq2xrGwfMcXjmDbPwv3v00NyumJ5zfA1v+xnEE/XhKpcTLpSBDVr3ll12zYoUV7dY79N/aylUGPkTg=="),
+        ("des", "cbc", "pkcs7", "+OsCtRHAwTDzkRjeClXo6XixJhYcZs6j", "Ndp10oQniYE=",
+         "MtQ1tXwVVKYCb94FhWpVMszhxxCNRW6I85QeWaZXgaKrEs7DR5up1/EbC6KI+KHp6kLifRnD3XQIEE0Uyd5TBmPYGCty3j2Zs2uDAPfOcRhjt95RPAgixTJk6ymyuhCGOopsweZatanv+qeo6mNicA=="),
+        ("des", "ecb", "ansix923", "toiEwHkpcOY=", "5I7pou+StHw=",
+         "ddjxDb4glsu5eTpG7pe8fYWIpDfSen58Pt5l6+u74fW8u0i9OMLgoRKHFsIeiiMDCPGopixvATlRdBwUY90P3566w1oqqC2fTUmn0ADrlcVbAmAikNmcB4C2692EVlb2Vb0N9BY5te6NQW+bdNY1ZQ=="),
+    )
+    SECURE = (
+        "76492d1116743f0423413b16050a5345MgB8AHcARQBwAEwAKwBKAEwANAA3AGQAcABMAEkAUQBWAHEAcABsACsAWABzAEEAPQA9AHwANgA0ADcAMwA5AGMAZABlAGQAMAAyADUAOQBm"
+        "ADcANgA1ADgAMQAwAGQANQA2AGEAMwA4AGYAZAA2ADEAZQA3AGYANAAzAGMAYgAzADEAYwAzAGQAYwAyADAAYwBmADcAOABhADMAYwBiADcANgAwADEAOAA2AGYAZABkADMAZgAyADAA"
+        "MgA4ADMAMwA5AGIAYgA4ADkANwAwAGQANgA5ADYANwA1ADEAMAA3ADMAYwBlADQAYwA0ADMANgBhAGMAOAA0ADgAZgBiAGIAZQAwADQAYQBmADAAOABjADEAYQA0AGMAZQAzADIAMwBj"
+        "ADgAZgA2ADUAYwAyADcANgA5AGMAZQBmAGQAYwA2AGQAMAA1ADcAZAA1ADIANQAwADIAOQAzADkAZAAxAGQANgA3ADIAOABjADEAZQA1ADEAMQA=")
+
+    def test_windows(self):
+        for sort, mode, padding, key, iv, data in self.MADE:
+            key, iv, data = map(base64.b64decode, (key, iv, data))
+            with self.subTest(sort=sort, mode=mode):
+                self.assertEqual(ciphers.decrypt(sort, mode, key, iv, data, padding), self.PLAIN)
+                with self.assertRaises(ciphers.Wrong):
+                    ciphers.decrypt(sort, mode, key[1:], iv, data, padding)
+                with self.assertRaises(ciphers.Wrong):
+                    ciphers.decrypt(sort, mode, key, iv, data[1:], padding)
+
+    def test_official(self):
+        text = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+        for mode, key, iv, data, plain in (
+                ("ctr", "2b7e151628aed2a6abf7158809cf4f3c", "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+                 "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff", text),
+                ("gcm", "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+                 "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e",
+                 "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72")):
+            self.assertEqual(ciphers.decrypt("aes", mode, *map(bytes.fromhex, (key, iv, data))).hex(), plain)
+        self.assertEqual(ciphers.fernet(b"cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=", b"gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODy021cpGVWKZ_eEwCGM4BLLF_5CV9dOPmrhuVUPgJobwOz7JcbmrR64jVmpU4IwqDA=="), b"hello")
+
+    def test_secure_string(self):
+        self.assertEqual(ciphers.secure_string(self.SECURE, bytes(range(1, 17))), 'Write-Output "from a secure string"')
+        for text in ("", "abc", self.SECURE[:90]):
+            with self.assertRaises(ciphers.Wrong):
+                ciphers.secure_string(text, bytes(range(1, 17)))
+
+
+class Encrypted(unittest.TestCase):
+    """Scripts that carry their key along."""
+    COMMAND = b"Start-Process calc; $a = 'made up'"
+    KEYS = f"$k=[Convert]::FromBase64String('{samples.text64(samples.KEY)}');$v=[Convert]::FromBase64String('{samples.text64(samples.IV)}');"
+    PROGRAM = samples.dotnet([("System.Diagnostics", "Process", "Start")], ["a made-up text in it"])
+
+    def found(self, name, source, text, rule="hides commands with encryption"):
+        result = scan.scan(source.encode(), name)
+        self.assertIn(text, result.text)
+        self.assertIn((scan.HIGH, rule), result.hits)
+        return result
+
+    def test_powershell(self):
+        data = samples.text64(samples.locked(self.COMMAND))
+        packed = samples.text64(samples.locked(gzip.compress(self.COMMAND)))
+        slow = hashlib.pbkdf2_hmac("sha1", b"made up", bytes(range(1, 9)), 1000, 48)
+        hashed = hashlib.sha256(b"made up").digest()
+        for source, rule in (
+                (f"$a=[Security.Cryptography.Aes]::Create();$a.Key=$k;$a.IV=$v;$x=[Convert]::FromBase64String('{data}');"
+                 "iex ([Text.Encoding]::UTF8.GetString($a.CreateDecryptor().TransformFinalBlock($x,0,$x.Length)))", None),
+                (f"$a=New-Object Security.Cryptography.AesManaged\n$m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('{packed}'))\n"
+                 "$c=New-Object Security.Cryptography.CryptoStream($m,$a.CreateDecryptor($k,$v),[Security.Cryptography.CryptoStreamMode]::Read)\n"
+                 "$g=New-Object IO.Compression.GzipStream($c,[IO.Compression.CompressionMode]::Decompress)\n"
+                 "iex (New-Object IO.StreamReader($g)).ReadToEnd()", "runs text as code"),
+                ("function D($t){$p=New-Object Security.Cryptography.Rfc2898DeriveBytes('made up',[byte[]](1..8),1000);"
+                 "$a=New-Object Security.Cryptography.RijndaelManaged;$a.Key=$p.GetBytes(32);$a.IV=$p.GetBytes(16);"
+                 "$b=[Convert]::FromBase64String($t);$m=New-Object IO.MemoryStream;"
+                 "$c=New-Object Security.Cryptography.CryptoStream($m,$a.CreateDecryptor(),'Write');$c.Write($b,0,$b.Length);$c.Close();"
+                 f"[Text.Encoding]::UTF8.GetString($m.ToArray())}}iex (D '{samples.text64(samples.locked(self.COMMAND, slow[:32], slow[32:]))}')", None),
+                ("$h=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('made up'));"
+                 f"$a=[Security.Cryptography.SymmetricAlgorithm]::Create('AES');$x=[Convert]::FromBase64String('{samples.text64(samples.locked(self.COMMAND, hashed))}');"
+                 "iex ([Text.Encoding]::UTF8.GetString($a.CreateDecryptor($h,$v).TransformFinalBlock($x,0,$x.Length)))", None)):
+            with self.subTest(source=source[:60]):
+                self.found("a.ps1", self.KEYS + source, "Start-Process calc; $a = 'made up'", rule or "hides commands with encryption")
+
+    def test_secure_string(self):
+        for source in ("$s=ConvertTo-SecureString '%s' -Key (1..16);iex ([Runtime.InteropServices.Marshal]::PtrToStringAuto("
+                       "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)))",
+                       "iex (New-Object Management.Automation.PSCredential('a',('%s'|ConvertTo-SecureString -Key (1..16)))).GetNetworkCredential().Password"):
+            self.assertIn('Write-Output "from a secure string"', psrun.undo(source % Ciphers.SECURE)[0])
+
+    def test_wrong_key(self):
+        data = samples.text64(samples.locked(self.COMMAND))
+        for key in ("$k=[byte[]](1..32);", "$k=[byte[]](1..5);", "$k=Get-Something;"):
+            source = self.KEYS + key + (f"$a=[Security.Cryptography.Aes]::Create();$x=[Convert]::FromBase64String('{data}');"
+                                        "iex ([Text.Encoding]::UTF8.GetString($a.CreateDecryptor($k,$v).TransformFinalBlock($x,0,$x.Length)));Start-Sleep 'after it'")
+            result = scan.scan(source.encode(), "a.ps1")
+            self.assertNotIn("made up", result.text)
+            self.assertIn("after it", "\n".join(psrun.undo(source)[0]))
+
+    def test_batch(self):
+        for name in ("powershell.exe", "%~nx0.exe"):
+            result = self.found("a.bat", samples.loader_batch(self.PROGRAM, name), "a made-up text in it", "has a program hidden inside")
+            self.assertEqual([hidden.data for hidden in result.protectors], [self.PROGRAM])
+        self.assertEqual(scan.scan(samples.loader_batch(b"only text").encode(), "a.bat").protectors, [])
+
+    def test_batch_reads_itself(self):
+        text = samples.text64(self.COMMAND)
+        for source in (f"@echo off\r\npowershell -nop -c \"$l=(gc '%~f0')[-1];iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.Substring(4))))\"\r\nrem {text}\r\n",
+                       f"set \"zz={text[:20]}\"\r\nset \"yy={text[20:]}\"\r\npowershell -c \"iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:zz+$env:yy)))\"\r\n"):
+            self.assertIn("Start-Process calc", "\n".join(tricks.undo(source, "bat")))
+
+    def test_statements_without_a_sign_between(self):
+        for source in ("function a($p){$p}$q=a 'go calc';iex $q", "foreach($l in 1){$x='go calc'}iex $x", "if(1){$x='go calc'}iex $x"):
+            self.assertIn("go calc", psrun.undo(source)[0], source)
+
+    def test_javascript(self):
+        script = b"require('child_process').exec('calc made-up')"
+        salt = b"saltsalt"
+        key = ciphers.key_from_password(b"made up", salt, 48)
+        text = samples.text64(b"Salted__" + salt + samples.locked(script, key[:32], key[32:]))
+        k, v, data = samples.KEY.hex(), samples.IV.hex(), samples.locked(script)
+        for source in (
+                f"const c=require('crypto');const d=c.createDecipheriv('aes-256-cbc',Buffer.from('{k}','hex'),Buffer.from('{v}','hex'));"
+                f"let o=d.update('{data.hex()}','hex','utf8');o+=d.final('utf8');eval(o)",
+                f"import {{createDecipheriv,createHash}} from 'crypto';const k=createHash('sha256').update('made up').digest();"
+                f"const d=createDecipheriv('aes-256-cbc',k,Buffer.from('{v}','hex'));new Function(Buffer.concat([d.update("
+                f"Buffer.from('{samples.text64(samples.locked(script, hashlib.sha256(b'made up').digest()))}','base64')),d.final()]).toString())()",
+                f"const C=require('crypto-js');eval(C.AES.decrypt('{text}','made up').toString(C.enc.Utf8))",
+                f"var k=CryptoJS.enc.Hex.parse('{k}');eval(CryptoJS.AES.decrypt({{ciphertext:CryptoJS.enc.Base64.parse('{samples.text64(data)}')}},k,"
+                f"{{iv:CryptoJS.enc.Hex.parse('{v}'),mode:CryptoJS.mode.CBC,padding:CryptoJS.pad.Pkcs7}}).toString(CryptoJS.enc.Utf8))"):
+            with self.subTest(source=source[:60]):
+                self.found("a.js", source, "exec('calc made-up')")
+
+    def test_harmless(self):
+        source = self.KEYS + ("$a=[Security.Cryptography.Aes]::Create();$a.Key=$k;$a.IV=$v;"
+                              f"$x=[Convert]::FromBase64String('{samples.text64(samples.locked(b'the title of a window'))}');"
+                              "$t=[Text.Encoding]::UTF8.GetString($a.CreateDecryptor().TransformFinalBlock($x,0,$x.Length))")
+        self.assertNotIn((scan.HIGH, "hides commands with encryption"), scan.scan(source.encode(), "a.ps1").hits)
+
+    def test_python(self):
+        key, token = samples.fernet(b"import os\nos.system('calc made-up')\n" + b"#" * 40)
+        source = f"from cryptography.fernet import Fernet\nexec(Fernet(b'{key}').decrypt(b'{token}'))\n"
+        self.found("a.py", source, "os.system('calc made-up')", "hides its own code in packed data")
+        self.assertNotIn("calc", scan.scan(source.replace(key[:4], "AAAA").encode(), "a.py").text)
+
+
+class DotNet(unittest.TestCase):
+    CALLS = [("System.Net", "WebClient", "DownloadString"), ("System.Diagnostics", "Process", "Start"), ("System.Drawing", "Graphics", "CopyFromScreen")]
+
+    def test_reading(self):
+        image = pe.PE(samples.dotnet(self.CALLS, ["one", "caf\u00e9 \u20ac", "x" * 200], [("GetAsyncKeyState", "user32.dll")], [("a.txt", b"hello")]))
+        net = image.dotnet()
+        self.assertEqual(net.calls, ["System.Net.WebClient::DownloadString", "System.Diagnostics.Process::Start", "System.Drawing.Graphics::CopyFromScreen"])
+        self.assertEqual(net.texts, ["one", "caf\u00e9 \u20ac", "x" * 200])
+        self.assertEqual(net.native, [("GetAsyncKeyState", "user32.dll")])
+        self.assertEqual(list(net.files()), [("a.txt", b"hello")])
+        self.assertEqual({label for label, _ in image.abilities()}, {"goes online", "starts programs", "records the screen", "keyboard, screen or clipboard"})
+        self.assertIsNone(pe.PE(samples.dll({"KERNEL32.dll": ["Sleep"]})).dotnet())
+
+    def test_files_inside(self):
+        inner = samples.dotnet(texts=["the inner one"])
+        packer = zlib.compressobj(wbits=-15)
+        packed = packer.compress(inner) + packer.flush()
+        program = samples.dotnet(files=[("a.dat", inner), ("b.compressed", packed), ("costura.lib.dll.compressed", packed), ("c.resources", b"\xce\xca\xef\xbe....." + inner)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "a.exe")
+            with open(path, "wb") as handle:
+                handle.write(program)
+            entries = {entry.name.split(" >> ")[-1]: entry.data for entry in files.walk(path)}
+        self.assertEqual({name for name, data in entries.items() if data == inner}, {"a.dat", "b.compressed", "c.resources at 9"})
+        self.assertIn("costura.lib.dll.compressed", "\n".join(report.describe("a.exe", program)[2]))
+
+    def test_scrambled_names(self):
+        for own, scrambled in ((["Main", "LoadSettings"] * 20, False), ([chr(0x4E00 + i) for i in range(30)], True), ([f"a{i}" for i in range(30)], True)):
+            self.assertEqual(pe.PE(samples.dotnet(own=own)).dotnet().scrambled(), scrambled)
+        self.assertIn("scrambled", "\n".join(report.describe("a.exe", samples.dotnet(own=["a"] * 30))[2]))
+
+    def test_texts_stay_apart(self):
+        found = scan.scan_program(samples.dotnet(texts=["https://example.com/a.txt", "3only"]))
+        self.assertEqual(found.urls, ["https://example.com/a.txt"])
+
+    def test_damaged(self):
+        good = samples.dotnet(self.CALLS, ["one"], [("GetAsyncKeyState", "user32.dll")], [("a.txt", b"hello")])
+        chance = random.Random(4)
+        for _ in range(1500):
+            data = bytearray(good)
+            for _ in range(chance.choice((1, 3, 20))):
+                data[chance.randrange(0x200, len(data))] = chance.choice((0, 1, 127, 255, chance.randrange(256)))
+            net = pe.PE(bytes(data)).dotnet()
+            list(net.files() if net else ())
+        self.assertIn("damaged", "\n".join(report.describe("a.exe", good.replace(b"BSJB", b"BSJX"))[2]))
 
 
 if __name__ == "__main__":

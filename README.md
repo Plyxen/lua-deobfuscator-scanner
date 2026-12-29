@@ -96,6 +96,11 @@ JavaScript and PowerShell files also go through a small imitation of these langu
 functions, packed data, and scripts inside of scripts. That opens files from javascript-obfuscator. The imitation has no access
 to files, programs or the internet: what a script wants from outside, such as `x.Run("calc")`, is only written down.
 
+Text and programs that a script keeps encrypted are opened when the key or password stands in the file. In PowerShell that
+is AES, DES, Triple DES and `ConvertTo-SecureString -Key`, in JavaScript the `crypto` of Node.js and CryptoJS, and in Python
+Fernet. A batch file that keeps an encrypted program in its own last lines, as many RATs do, is opened too, and the
+program in it gets a result with the rest.
+
 ## What it can open
 
 | Protector or file | Result |
@@ -111,6 +116,7 @@ to files, programs or the internet: what a script wants from outside, such as `x
 | Programs made with PyInstaller | The author's scripts and modules inside, each with a result of its own |
 | Compiled Python 2.7 and 3.0 to 3.14 (`.pyc`) | All text constants and names, also in code packed with zlib, lzma, bz2, base64 or `marshal`, layer by layer |
 | Java (`.jar`, `.class`) | The texts and used functions of all classes together, and the files inside |
+| Programs for .NET | The functions they use, all texts, and programs and scripts inside. The code itself is not read |
 | Office files | Macros, attached files, and templates loaded from the internet. Excel 4 macros are only marked |
 | Shortcuts (`.lnk`) | The full command, also when it is pushed out of sight with spaces |
 | Installers | MSI: the files, and what it runs while installing. NSIS: the files and texts. Archives in or behind a program: the files. Inno Setup and AutoIt are only marked as not checked |
@@ -147,8 +153,12 @@ number of real files, so other versions of these protectors may not open.
   the example in Microsoft's description of the format.
 - The tricks of PowerShell, batch, VBScript and JavaScript were tried on made-up examples, and 1,806 harmless files gave no
   new alarm. Loops and functions are only worked out in JavaScript up to 1.5 MB and in PowerShell, within limits, and not
-  what is encrypted with AES. The reader for javascript-obfuscator was tried on three real files and on made-up ones. A file
+  what is encrypted with a key that comes from elsewhere. The reader for javascript-obfuscator was tried on three real files and on made-up ones. A file
   where it does not get through is marked as not fully checked.
+- Decryption was compared with what Windows itself makes and with official example values. Batch files with a hidden program
+  were only tried on made-up ones.
+- The reader for .NET was tried on about 700 harmless files from Microsoft and on generated ones. Many .NET programs hide their
+  texts, and those are not decoded. The tool says so when the names in a program were scrambled.
 - Prometheus was tried on generated samples and on the one example in its own documentation.
 - Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
 - Scripts are never run and archives are read without unpacking them to disk. The only program it starts

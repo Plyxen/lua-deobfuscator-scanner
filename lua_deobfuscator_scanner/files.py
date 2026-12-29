@@ -206,7 +206,18 @@ _CARRIED = (".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".lua
 
 
 def _inside_program(name, data, depth, budget):
-    """What a program carries: files of an installer, archives and the scripts of a program made from Python."""
+    """What a program carries: files of an installer, archives, files in a .NET program and the scripts of one made from Python."""
+    from .pe import PE, NotPE  # it needs this module too
+    try:
+        net = PE(data).dotnet()
+    except NotPE:
+        net = None
+    for inner, content in net.files() if net else ():
+        # libraries that were packed with Costura are part of nearly every other program
+        if kind(content) in ("WINDOWS PROGRAM", "LINUX PROGRAM", "zip") or inner.lower().endswith(_CARRIED):
+            if not inner.lower().startswith("costura.") and len(content) <= budget[0]:
+                budget[0] -= len(content)
+                yield from _expand(f"{name} >> {inner}", content, depth + 1, budget)
     for sort, found in carriers.inside(data):
         if sort == "unread":
             yield Entry(name, problem=f"{found}: what is in it is NOT CHECKED")

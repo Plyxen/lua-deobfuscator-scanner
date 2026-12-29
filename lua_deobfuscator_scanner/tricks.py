@@ -11,6 +11,7 @@ import warnings
 import zlib
 
 from . import jsrun, psrun
+from .little import Notes
 
 MAX_WORK = 30_000_000    # letters put together in one file
 MAX_TEXT = 3_000_000     # length of one text
@@ -19,6 +20,16 @@ MAX_NESTED = 5           # hidden text inside hidden text ...
 
 LANGUAGES = {".ps1": "ps", ".psm1": "ps", ".bat": "bat", ".cmd": "bat", ".vbs": "vb", ".vbe": "vb", ".vba": "vb", ".js": "js",
              ".jse": "js", ".mjs": "js", ".hta": "web", ".wsf": "web"}
+
+
+class Side:
+    """What else came up while a file was undone, and what its parts need to know about the whole file."""
+
+    def __init__(self, own=None):
+        self.trouble = []        # reasons why some of it stays hidden
+        self.files = {}          # programs that were inside
+        self.locked = {}         # texts that were encrypted
+        self.own, self.names = own, {}  # the text of the whole file, and the variables that a batch file sets
 
 
 class Stop(Exception):
@@ -738,9 +749,9 @@ _OTHERS = {"path", "temp", "tmp", "appdata", "localappdata", "userprofile", "use
            "cmdcmdline", "psmodulepath", "programw6432", "onedrive", "sessionname", "java_home", "prompt"}
 
 
-def _batch(code, budget):
-    """The lines of a batch file that read differently once their variables and ``^`` signs are gone."""
-    values, found = {}, []
+def _batch(code, budget, values):
+    """The lines of a batch file that read differently once their variables and ``^`` signs are gone. ``values`` gets its variables."""
+    found = []
 
     def change(match):
         if match.re is _PERCENT and match[1] is None:
@@ -793,51 +804,63 @@ def _batch(code, budget):
 
 _BLOCK = re.compile(r"<script\b([^>]{0,1000})>(.*?)(?:</script|\Z)", re.I | re.S)
 _SHELL = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*", re.I)
+_COMMAND = re.compile(r"[ \t\"]-c(?:ommand)?[ \t]+([^\r\n]{12,})", re.I)
 _CODE = re.compile(r"[+&(]\s*['\"]|\bchr\w*\s*\(|\[char|fromcharcode|`|-join|-f\b|reverse|replace|base64|\^|%\w+%", re.I)
 _SCRAMBLED = re.compile(r"_0x[0-9a-f]{4,6}\b")
 MAX_SCRIPT = 1_500_000   # longer JavaScript is only looked at piece by piece
 #: Without any of these a script does not hide much, and working it out would only take time.
-_WORTH_IT = re.compile(r"_0x[0-9a-f]{4}|charCodeAt|fromCharCode|\batob\b|unescape|base64|\beval\b|\bFunction\s*\(|ActiveXObject|WScript|child_process|"
+_WORTH_IT = re.compile(r"_0x[0-9a-f]{4}|charCodeAt|fromCharCode|\batob\b|unescape|base64|\beval\b|\bFunction\s*\(|ActiveXObject|WScript|child_process|createDecipher|CryptoJS|"
                        r"\.reverse\(\)|\]\.join\(|parseInt\([^()]{1,60},\s*(?:16|0x10|36|2)\)")
 
-_WORTH_IT_PS = re.compile(r"-bxor|\[char|\[scriptblock|\biex\b|invoke-expression|frombase64|-join|-f\b|reverse|[&.]\s*\(|\.invoke|replace|`\w|['\"]\s*\+|split|enc", re.I)
+_WORTH_IT_PS = re.compile(r"-bxor|\[char|\[scriptblock|\biex\b|invoke-expression|frombase64|-join|-f\b|reverse|[&.]\s*\(|\.invoke|replace|`\w|['\"]\s*\+|split|enc|createdecryptor|securestring", re.I)
 
 
-def _work_out(code, language, budget, trouble):
+def _work_out(code, language, side):
     """What a whole JavaScript or PowerShell file does with its texts, also those from loops and functions."""
+    notes = Notes()
     if language == "ps":
-        return psrun.undo(code, budget)[0] if len(code) <= MAX_SCRIPT and _WORTH_IT_PS.search(code) else []
+        if len(code) > MAX_SCRIPT or not _WORTH_IT_PS.search(code):
+            return []
+        notes.own = side.own
+        lines = psrun.undo(code, notes, side.names)[0]
+        side.files.update(notes.files)
+        side.locked.update(notes.locked)
+        return lines
     scrambled = len(set(_SCRAMBLED.findall(code[:3_000_000]))) >= 25
     if len(code) > MAX_SCRIPT or not _WORTH_IT.search(code):
         lines, whole, solved = [], not scrambled, True
     else:
-        lines, whole, solved = jsrun.undo(code, budget)
+        lines, whole, solved = jsrun.undo(code, notes)
+        side.files.update(notes.files)
+        side.locked.update(notes.locked)
     if scrambled and not (whole and solved):
-        trouble.append("it was scrambled with javascript-obfuscator or something like it, and only some of its text could be read")
+        side.trouble.append("it was scrambled with javascript-obfuscator or something like it, and only some of its text could be read")
     return lines
 
 
-def undo(code, language, budget=None, depth=0, trouble=None):
-    """Texts that only show once the hidden parts of ``code`` are undone. ``trouble`` gets the reasons why some stay hidden."""
+def undo(code, language, budget=None, depth=0, side=None):
+    """Texts that only show once the hidden parts of ``code`` are undone."""
     budget = budget if budget is not None else [MAX_WORK]
-    trouble = trouble if trouble is not None else []
+    side = side or Side(code)
     found = []
     if "#@~^" in code:
         for plain in encoded(code):
-            found += [plain, *undo(plain, language, budget, depth + 1)] if depth < MAX_NESTED else [plain]
+            found += [plain, *undo(plain, language, budget, depth + 1, side)] if depth < MAX_NESTED else [plain]
     if language == "web":
         kept = "js"
         for match in _BLOCK.finditer(code):
             kept = "vb" if re.search(r"vbs", match[1], re.I) else "js" if re.search(r"javascript|jscript", match[1], re.I) else kept
-            found += undo(match[2], kept, budget, depth, trouble)
+            found += undo(match[2], kept, budget, depth, side)
         return found
     made = []
     if language == "bat":
-        lines = _batch(code, budget)
+        lines = _batch(code, budget, side.names)
         found += ["\n".join(lines)] if lines else []
         made = [m[0] for text in (code, *found) for m in _SHELL.finditer(text)]
+        made += [m[1] for text in (code, *found) for m in _COMMAND.finditer(text)]  # also when the program has another name
         for command in dict.fromkeys(made):
-            found += undo(command.replace('\\"', "\0").replace('"', " ").replace("\0", '"'), "ps", budget, depth + 1) if depth < MAX_NESTED else []
+            command = command.replace("%%", "%").replace('\\"', "\0").replace('"', " ").replace("\0", '"')
+            found += undo(command, "ps", budget, depth + 1, side) if depth < MAX_NESTED else []
         return found
     reader = _Reader(language, budget)
     try:
@@ -846,12 +869,12 @@ def undo(code, language, budget=None, depth=0, trouble=None):
         pass
     found += ["\n".join(reader.lines)] if reader.lines else []
     if language in ("js", "ps") and depth < 2:
-        lines = _work_out(code, language, None, trouble)
+        lines = _work_out(code, language, side)
         found += ["\n".join(lines)] if lines else []
         reader.made += [line for line in lines if language == "js" and _SHELL.search(line)]
     if depth < MAX_NESTED:
         for text in dict.fromkeys(reader.made):
             shell = _SHELL.search(text)
             if budget[0] > 0 and (shell or _CODE.search(text)):
-                found += undo(text, "ps" if shell else language, budget, depth + 1)
+                found += undo(text, "ps" if shell else language, budget, depth + 1, side)
     return found

@@ -6,12 +6,13 @@ wants to make with the texts that it put together for them.
 import base64
 import binascii
 import functools
+import hashlib
 import json
 import math
 import re
 import urllib.parse
 
-from . import jsread
+from . import ciphers, jsread
 from .little import MAX_LOOK, MAX_STEPS, MAX_TEXT, Enough, Notes, Stop, Unknown, Vague, cost, pattern, quick, shown
 
 
@@ -771,6 +772,134 @@ _FIXED = {"undefined": None, "NaN": NAN, "Infinity": INFINITY}
 _MAKERS = {str: "String", int: "Number", float: "Number", bool: "Boolean", Array: "Array", Bytes: "Array", Function: "Function", Native: "Function", Regex: "RegExp"}
 
 
+# --- crypto of Node.js, and CryptoJS ---
+
+_CIPHER = re.compile(r"(aes)-?(128|192|256)(?:-(cbc|ecb|ctr|gcm))?|(des)-(?:(ede3|ede)-?)?(cbc|ecb)?")
+_CRYPTO = re.compile(r"(?:^|\.)(createDecipher(?:iv)?|createHash|scryptSync|pbkdf2Sync)$|"
+                     r"\.(AES|DES|TripleDES)\.decrypt$|\.enc\.(\w+)\.(parse|stringify)$|CryptoJS\S*\.(MD5|SHA1|SHA256|SHA512)$|crypto-js\S*\.(MD5|SHA1|SHA256|SHA512)$", re.I)
+
+
+def _raw(value, how=None):
+    if type(value) is Object and "words" in value:
+        value = value["words"]
+    if type(value) not in (str, Bytes, Array):
+        raise Vague
+    if type(value) is Bytes:
+        try:
+            return bytes(value)
+        except (TypeError, ValueError):
+            pass
+    return bytes(_some_bytes(value, how))
+
+
+def _native(name):
+    return lambda run: Native(name, lambda _, this, *args: run(*args))
+
+
+def _words(run, data):
+    """What CryptoJS calls a WordArray."""
+    made = Object(words=Bytes(data), sigBytes=len(data))
+    made["toString"] = _native("toString")(lambda how=None: _bytes_text(run, made["words"], shown(how, text_of).rpartition(".")[2] if how is not None else "hex"))
+    return made
+
+
+def _decipher(run, name, key, iv):
+    found = _CIPHER.fullmatch(name.lower())
+    if not found:
+        raise Vague
+    sort, mode = found[1] or found[4], found[3] or found[6] or "cbc"
+    state = {"data": b"", "given": 0, "padding": "pkcs7"}
+
+    def give(data, how):
+        run.notes.pay(len(data))
+        run.notes.unlocked(data)
+        return Bytes(data) if how is None else _bytes_text(run, Bytes(data), how)
+
+    def update(data=None, how=None, out=None):
+        state["data"] += _raw(data, how)
+        run.notes.decrypting(sort, len(state["data"]))
+        try:
+            plain = ciphers.decrypt(sort, mode, key, iv, state["data"], state["padding"])
+        except ciphers.Wrong:  # maybe more is coming
+            size = 16 if sort == "aes" else 8
+            plain = ciphers.decrypt(sort, mode, key, iv, state["data"][:len(state["data"]) // size * size], "none")
+        plain, state["given"] = plain[state["given"]:], len(plain)
+        return give(plain, out)
+
+    made = Object(update=_native("update")(update), final=_native("final")(lambda how=None: give(b"", how)))
+    for other in ("setAuthTag", "setAAD"):
+        made[other] = _native(other)(lambda *_: made)
+    made["setAutoPadding"] = _native("setAutoPadding")(lambda on=True, *_: state.update(padding="pkcs7" if on else "none") or made)
+    return made
+
+
+def _hash(run, sort):
+    state = hashlib.new(sort)
+
+    def digest(how=None):
+        return Bytes(state.digest()) if how is None else _bytes_text(run, Bytes(state.digest()), how)
+
+    made = Object(digest=_native("digest")(digest))
+
+    def update(data=None, how=None):
+        data = _raw(data, how)
+        run.notes.spend(2000 + 10 * len(data))
+        state.update(data)
+        return made
+
+    made["update"] = _native("update")(update)
+    return made
+
+
+def _crypto(run, path, args):
+    """The result of a function that decrypts or makes a key, or None when ``path`` is something else."""
+    found = _CRYPTO.search(path)
+    if not found:
+        return None
+    run.notes.spend(3000 + 10 * sum([len(arg) for arg in args if isinstance(arg, (str, list))]))
+    if found[3]:
+        how, value = found[3].lower(), args[0]
+        return _words(run, _raw(value, how)) if found[4] == "parse" else _bytes_text(run, Bytes(_raw(value)), how)
+    if found[5] or found[6]:
+        return _words(run, hashlib.new((found[5] or found[6]).lower(), _raw(args[0])).digest())
+    if found[2]:
+        data, key, more = args[0], args[1], args[2] if len(args) > 2 and type(args[2]) is Object else {}
+        data = _raw(data.get("ciphertext") if type(data) is Object else data, "base64")
+        sort = "aes" if found[2].lower() == "aes" else "des"
+        run.notes.decrypting(sort, len(data))
+        if type(key) is str:
+            if sort != "aes":
+                raise Vague
+            plain = ciphers.openssl(data, key.encode("utf-8"))
+        else:
+            mode, padding = (shown(more[name], text_of).rpartition(".")[2].lower() if name in more else usual for name, usual in (("mode", "cbc"), ("padding", "pkcs7")))
+            plain = ciphers.decrypt(sort, mode, _raw(key), _raw(more["iv"]) if "iv" in more else b"", data, {"nopadding": "none", "zeropadding": "zeros"}.get(padding, padding))
+        run.notes.unlocked(plain)
+        return _words(run, plain)
+    name = found[1].lower()
+    if name == "createhash":
+        return _hash(run, text_of(args[0]).lower().replace("-", ""))
+    if name == "scryptsync":
+        cost_, block, times = (int32(args[3].get(a, args[3].get(b, usual))) if len(args) > 3 and type(args[3]) is Object else usual
+                               for a, b, usual in (("N", "cost", 16384), ("r", "blockSize", 8), ("p", "parallelization", 1)))
+        if cost_ * block * times > 1 << 18 or int32(args[2]) > 1024:
+            raise Vague
+        run.notes.spend(3 * MAX_TEXT)
+        return Bytes(hashlib.scrypt(_raw(args[0]), salt=_raw(args[1]), n=cost_, r=block, p=times, dklen=int32(args[2]), maxmem=1 << 28))
+    if name == "pbkdf2sync":
+        rounds, size = int32(args[2]), int32(args[3])
+        run.notes.spend(max(0, rounds) * 40)
+        return Bytes(ciphers.slow_key(text_of(args[4]).lower().replace("-", "") if len(args) > 4 else "sha1", _raw(args[0]), _raw(args[1]), rounds, size))
+    sort = text_of(args[0])
+    if name == "createdecipheriv":
+        return _decipher(run, sort, _raw(args[1]), _raw(args[2]) if args[2] is not None and args[2] is not NULL else b"")
+    size = _CIPHER.fullmatch(sort.lower())
+    if not size or not size[1]:
+        raise Vague
+    both = ciphers.key_from_password(_raw(args[1]), b"", int(size[2]) // 8 + 16)
+    return _decipher(run, sort, both[:-16], both[-16:])
+
+
 # --- the decoders of javascript-obfuscator ---
 
 _ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
@@ -936,7 +1065,7 @@ class _Run:
         if kind is Function:
             return self.enter(function, args, this)
         if kind is Native:
-            self.notes.pay(cost(function.name, *args))
+            self.notes.call(function.name, *args)
             try:
                 found = function.run(self, this, *args)
                 if type(found) is str or isinstance(found, list):
@@ -945,6 +1074,13 @@ class _Run:
             except (Vague, TypeError, ValueError, IndexError, KeyError, AttributeError, OverflowError, ZeroDivisionError):
                 return self.unknown_call(Unknown(function.name), args)
         if kind is Unknown:
+            if args:
+                try:
+                    found = _crypto(self, function.path, args)
+                    if found is not None:
+                        return found
+                except (Vague, ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+                    pass
             return self.unknown_call(function, args, made)
         raise Thrown(Object(name="TypeError", message="not a function"))
 
@@ -957,6 +1093,10 @@ class _Run:
         text = function.text or any(type(a) is str and a or type(a) is Unknown and a.text or isinstance(a, list) and a for a in args)
         if text:
             self.notes.add(path)
+        for arg in args:
+            if type(arg) is Bytes and len(arg) > 200:
+                self.notes.spend(10 * len(arg))
+                self.notes.keep(arg)
         for arg in args:  # what should be called later
             for one in list(arg.values()) if type(arg) is Object else [arg]:
                 if type(one) is Function and id(one.node) not in self.used:

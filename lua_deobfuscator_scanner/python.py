@@ -14,6 +14,8 @@ import struct
 import sys
 import zlib
 
+from . import ciphers
+
 MAX_ITEMS = 5_000_000
 MAX_OUTPUT = 60_000_000
 
@@ -307,7 +309,10 @@ def _unescape(raw):
 
 def source_layers(source):
     """The same for a Python script that is not compiled."""
-    return [text for raw in _literals(source, 60) for text in layers(_unescape(raw))]
+    found = [text for raw in _literals(source, 60) for text in layers(_unescape(raw))]
+    for plain in ciphers.fernets(source):
+        found += [plain.decode("utf-8", "replace"), *source_layers(plain), *layers(plain)]
+    return found
 
 
 # --- PyInstaller ------------------------------------------------------------

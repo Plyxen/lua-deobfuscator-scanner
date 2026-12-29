@@ -2,6 +2,7 @@
 import re
 import struct
 
+from .dotnet import DotNet
 from .files import entropy
 
 GROUPS = (
@@ -38,7 +39,7 @@ class NotPE(ValueError):
 
 class PE:
     def __init__(self, data):
-        self.data = data
+        self.data, self._dotnet = data, False
         try:
             self._parse()
         except (struct.error, IndexError, ValueError) as error:
@@ -106,8 +107,20 @@ class PE:
             entry += 20
         return found
 
+    def dotnet(self):
+        """What the tables of a .NET program say, or None when it is not one or they are damaged."""
+        if self._dotnet is False:
+            try:
+                self._dotnet = DotNet(self) if self.is_dotnet() else None
+            except (struct.error, IndexError, KeyError, TypeError, ValueError):
+                self._dotnet = None
+        return self._dotnet
+
     def abilities(self):
         names = [f for functions in self.imports.values() for f in functions]
+        if self.dotnet():
+            yield from self.dotnet().abilities()
+            names = [name for name, _ in self.dotnet().native]
         for label, pattern in GROUPS:
             hits = sorted({n for n in names if re.match(pattern, n)})
             if hits:

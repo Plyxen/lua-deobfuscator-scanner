@@ -167,6 +167,14 @@ def _program(data):
         for shield in image.protection():
             lines.append(f"- **Packed with {shield}** to make it smaller. This list can be incomplete." if shield in SMALLER else
                          f"- **Protected with {shield}**, which hides what the code does: treat it as NOT checked.")
+        net = image.dotnet()
+        if image.is_dotnet() and not net:
+            lines.append("- **Not checked:** its .NET tables are damaged, which some protections do on purpose")
+        packed = [name for name, _ in net.resources if name.lower().startswith("costura.")] if net else []
+        if packed:
+            lines.append(f"- **Libraries packed inside with Costura**, not checked one by one: {_some(packed, 12)}")
+        if net and net.scrambled():
+            lines.append("- **Its names were scrambled**, which hides what its own code does")
         lines += [f"- **{label.capitalize()}:** {_some(hits)}" for label, hits in image.abilities()]
         packed = [name for name, _, value in image.section_entropy() if value > 7.2]
         if packed:

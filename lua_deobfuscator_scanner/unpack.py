@@ -16,6 +16,7 @@ import zlib
 from . import bytecode, files, prometheus, python, scramble
 from .luraph import letters, readable, texts13, texts14
 from .luatext import literals, plain_numbers, printable, strings
+from .pe import PE, NotPE
 
 MAX_OUTPUT = 50_000_000
 
@@ -542,6 +543,21 @@ def _inflate(data):
     return out
 
 
+def program_texts(data):
+    """All texts in a program, also those that .NET and Windows keep as UTF-16."""
+    try:
+        net = PE(data).dotnet()
+    except NotPE:
+        net = None
+    if net:  # its texts stand so close together that they would run into each other
+        return strings(data, 6) + [m[0].decode("utf-16-le") for m in re.finditer(rb"(?:[ -~]\0){6,}", data)] + net.texts + net.calls
+    return strings(data, 6) + strings(data.replace(b"\0", b""), 6)
+
+
+def hidden_program(data, where):
+    return Result("Hidden file", f"{where}, {files.kind(data)}", data, program_texts(data), complete=True)
+
+
 def embedded(source):
     results = []
     for start, _, value in literals(source, 300):
@@ -566,6 +582,9 @@ def embedded(source):
             continue
         if sort in files.COMPILED_LUA:
             results.append(compiled_lua(data, f", in line {line}"))
+            continue
+        if sort in PROGRAMS:
+            results.append(hidden_program(data, f"line {line}"))
             continue
         texts = [data.decode("utf-8", "replace")] if sort == "text" else strings(data, 6)
         results.append(Result("Hidden file", f"line {line}, {sort}", data, texts, note, complete=True))
@@ -669,6 +688,7 @@ def says(source):
 UNPACKERS = (luraph, ironbrew2, moonsec, psu, prometheus_texts, embedded, bytecode_inside)
 #: Results that do not say that the script as a whole is packed.
 PARTS = ("Hidden file", "Scrambled text", "Packed code")
+PROGRAMS = ("WINDOWS PROGRAM", "LINUX PROGRAM")
 
 
 def unpack(source, name=""):

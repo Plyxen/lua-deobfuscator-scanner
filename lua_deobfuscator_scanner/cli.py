@@ -319,6 +319,9 @@ def cmd_pe(args):
     print("\nUses:")
     for library, functions in pe.imports.items():
         print(f"    {safe(library)}: {len(functions)} functions")
+    net = pe.dotnet()
+    if net:
+        print(f"    .NET: {len(net.calls)} functions from outside, {len(net.native)} from Windows, {len(net.texts)} texts, {len(net.resources)} files inside")
     print("\nAbilities worth checking:")
     for label, hits in pe.abilities():
         print(f"    {label}: {safe(', '.join(hits))}")

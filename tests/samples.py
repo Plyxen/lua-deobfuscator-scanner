@@ -1,5 +1,7 @@
 """Builds small, harmless samples in the layouts the unpackers expect. No real script is included."""
 import base64
+import gzip
+import hmac
 import importlib.util
 import marshal
 import random
@@ -702,3 +704,92 @@ def cab(files, block=32768):
     size = 44 + len(names) + len(blocks)
     return b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, size, 0, 44, 0, 3, 1, 1, len(files), 0, 1, 0) + \
         struct.pack("<IHH", 44 + len(names), len(parts), 1) + names + blocks
+
+
+# --- encrypted scripts and .NET programs ---
+
+KEY, IV = bytes(range(32)), bytes(range(50, 66))
+
+
+def locked(data, key=KEY, iv=IV):
+    """AES in CBC mode. The reader only decrypts this way, so the steps for it stand here."""
+    from lua_deobfuscator_scanner.ciphers import _aes
+    size, out = 16 - len(data) % 16, b""
+    data += bytes([size]) * size
+    for i in range(0, len(data), 16):
+        iv = _aes(bytes(a ^ b for a, b in zip(iv, data[i:i + 16])), key, True)
+        out += iv
+    return out
+
+
+def text64(data):
+    return base64.b64encode(data).decode()
+
+
+def fernet(data, key=bytes(range(100, 132))):
+    body = b"\x80" + bytes(8) + IV + locked(data, key[16:])
+    return base64.urlsafe_b64encode(key).decode(), base64.urlsafe_b64encode(body + hmac.new(key[:16], body, "sha256").digest()).decode()
+
+
+def loader_batch(program, name="powershell.exe"):
+    """A batch file that keeps an encrypted program in its last line and runs it out of memory."""
+    return ("@echo off\r\n\"" + name + "\" -noprofile -command "
+            "function d($p){$a=[System.Security.Cryptography.Aes]::Create();$a.Mode=[System.Security.Cryptography.CipherMode]::CBC;"
+            f"$a.Key=[Convert]::('gnirtS46esaBmorF'[-1..-16] -join '')('{text64(KEY)}');$a.IV=[Convert]::FromBase64String('{text64(IV)}');"
+            "$t=$a.CreateDecryptor();$r=$t.TransformFinalBlock($p,0,$p.Length);$t.Dispose();$r;}"
+            "function z($p){$m=New-Object System.IO.MemoryStream(,$p);$o=New-Object System.IO.MemoryStream;"
+            "$g=New-Object System.IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$g.CopyTo($o);$o.ToArray();}"
+            "$c=[System.IO.File]::ReadAllText('%~f0').Split([Environment]::NewLine);"
+            "foreach($l in $c){if($l.StartsWith(':: ')){$x=$l.Substring(3);break;}}"
+            "$y=z (d ([Convert]::FromBase64String($x)));[System.Reflection.Assembly]::Load([byte[]]$y).EntryPoint.Invoke($null,$null);\r\n"
+            "exit /b\r\n:: " + text64(locked(gzip.compress(program))) + "\r\n")
+
+
+def dotnet(calls=(), texts=(), native=(), files=(), own=("Main",)):
+    """A 32-bit .NET program without any code. ``calls``: (namespace, class, method), ``native``: (function, DLL)."""
+    names, places = bytearray(b"\0"), {"": 0}
+
+    def name(text):
+        if text not in places:
+            places[text] = len(names)
+            names.extend(text.encode() + b"\0")
+        return places[text]
+
+    def sized(data):
+        return bytes([len(data)]) + data if len(data) < 128 else struct.pack(">H", len(data) | 0x8000) + data
+
+    types = list(dict.fromkeys(call[:2] for call in calls))
+    libraries = list(dict.fromkeys(library for _, library in native))
+    kept, resources = b"", []
+    for title, data in files:
+        resources.append(struct.pack("<IIHH", len(kept), 1, name(title), 0))
+        kept += struct.pack("<I", len(data)) + data
+    rows = {
+        0: [struct.pack("<HHHHH", 0, name("made-up.exe"), 0, 0, 0)],
+        1: [struct.pack("<HHH", 0, name(kind), name(space)) for space, kind in types],
+        6: [struct.pack("<IHHHHH", 0, 0, 0, name(title), 0, 1) for title in own],
+        10: [struct.pack("<HHH", types.index(call[:2]) + 1 << 3 | 1, name(call[2]), 0) for call in calls],
+        26: [struct.pack("<H", name(library)) for library in libraries],
+        28: [struct.pack("<HHHH", 0, 3, name(function), libraries.index(library) + 1) for function, library in native],
+        40: resources,
+    }
+    rows = {number: made for number, made in rows.items() if made}
+    tables = struct.pack("<IBBBBQQ", 0, 2, 0, 0, 1, sum(1 << number for number in rows), 0)
+    tables += b"".join(struct.pack("<I", len(made)) for made in rows.values()) + b"".join(b"".join(made) for made in rows.values())
+    user = b"\0" + b"".join(sized(text.encode("utf-16-le") + b"\0") for text in texts)
+    lists = [(b"#~\0\0", tables), (b"#Strings\0\0\0\0", bytes(names)), (b"#US\0", user)]
+    root = struct.pack("<IHHII", 0x424A5342, 1, 1, 0, 12) + b"v4.0.30319\0\0" + struct.pack("<HH", 0, len(lists))
+    at, body = len(root) + sum(8 + len(title) for title, _ in lists), b""
+    for title, data in lists:
+        root += struct.pack("<II", at + len(body), len(data)) + title
+        body += data + bytes(-len(data) % 4)
+    root += body
+    section = struct.pack("<IHHIIIIII", 72, 2, 5, 0x1048, len(root), 1, 0, 0x1048 + len(root), len(kept)) + bytes(40) + root + kept
+    head = bytearray(0x200)
+    head[:2], head[60:64] = b"MZ", struct.pack("<I", 0x80)
+    head[0x80:0x98] = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 224, 0x102)
+    struct.pack_into("<H", head, 0x98, 0x10B)
+    struct.pack_into("<I", head, 0x98 + 92, 16)
+    struct.pack_into("<II", head, 0x98 + 96 + 14 * 8, 0x1000, 72)
+    struct.pack_into("<8sIIII", head, 0x98 + 224, b".text", len(section), 0x1000, len(section), 0x200)
+    return bytes(head) + section

@@ -12,8 +12,8 @@ except ImportError:  # before Python 3.11
 
 from . import carriers, files, tricks
 from .fold import fold
-from .luatext import literals, split_comments, strings, unescape
-from .unpack import PARTS, unpack
+from .luatext import literals, split_comments, unescape
+from .unpack import PARTS, PROGRAMS, hidden_program, program_texts, unpack
 
 #: NOTE findings are normal enough not to be an alarm, but the user should know about them.
 HIGH, NOTE, MEDIUM, INFO = "HIGH", "NOTE", "MEDIUM", "INFO"
@@ -87,6 +87,7 @@ OTHER_RULES = (
     (HIGH, "runs text as code", r"Invoke-Expression|\biex\b|(?<![.\w])(?:exec|eval)\s*\(|\bExecuteGlobal\b|FromBase64String", re.I),
     (NOTE, "starts programs or commands",
      r"Start-Process|WScript\.Shell|\bsubprocess\b|\bos\.system\b|child_process|\bstart\s+\"", re.I),
+    (NOTE, "runs a program out of memory", r"\bAssembly\]?\s*(?:::|\.)\s*Load\s*\(", re.I),
     (NOTE, "deletes files", r"\bdel\s+/|\brmdir\s+/s|Remove-Item|shutil\.rmtree|\brd\s+/s", re.I),
 )
 #: Only for Python, as source and compiled. In compiled code every name stands on a line of its own.
@@ -210,12 +211,13 @@ def _decoded(source):
                         for line in _JOIN.sub(b"\0", source).split(b"\n") if b"\0" in line)
 
 
-def _undone(code, ending, layers, trouble):
+def _undone(code, ending, layers, side):
     """What shows once the tricks of a PowerShell, batch, VBScript or JavaScript file are undone."""
     language = tricks.LANGUAGES[ending]
-    found = tricks.undo(code.decode("utf-8", "replace"), language, trouble=trouble)
+    side.own = code.decode("utf-8", "replace")
+    found = tricks.undo(side.own, language, side=side)
     for text in dict.fromkeys(layers[2:]):  # what was written as base64 and the like
-        found += tricks.undo(text, "ps" if language == "bat" else language)
+        found += tricks.undo(text, "ps" if language == "bat" else language, side=side)
     return found + [text for piece in found for text in _decoded(piece.encode("utf-8", "replace")) if text]
 
 
@@ -422,7 +424,7 @@ def scan(source, name=""):
     java = name.endswith(files.JAVA)
     document = bool(_DOCUMENT.search(name))
     other = snake or java or document or ending in OTHER_SCRIPTS
-    opened, undone = unpack(source, name), []
+    opened, undone, locked = unpack(source, name), [], ""
     if sort in (*files.COMPILED_LUA, "PYTHON BYTECODE"):
         code, comments, layers = b"", b"", []
     else:
@@ -430,8 +432,12 @@ def scan(source, name=""):
         if other:
             layers = _layers(code)
             if ending in tricks.LANGUAGES:
-                undone = _undone(code, ending, layers, report.blind)
+                side = tricks.Side()
+                undone = _undone(code, ending, layers, side)
                 layers += undone
+                report.blind += side.trouble
+                locked = "\n".join(side.locked)
+                opened += [hidden_program(data, "in packed data") for data in side.files if files.kind(data) in PROGRAMS]
         else:
             layers, inner, left = _lua(code, opened)
             report.blind += left
@@ -465,6 +471,11 @@ def scan(source, name=""):
     if snake:
         rules += PYTHON_RULES
     report.hits = _find(rules, text)
+    if any(result.protector == "Hidden file" and files.kind(result.data) in PROGRAMS for result in opened):
+        report.hits[HIGH, "has a program hidden inside"] = collections.Counter(["Hidden file"])
+    secret = [(rule, found) for (level, rule), found in _find(rules, locked).items() if level in (HIGH, NOTE)] if locked else []
+    if secret:
+        report.hits[HIGH, "hides commands with encryption"] = sum((found for _, found in secret), collections.Counter())
     if undone:
         plain = "".join(code.decode("utf-8", "replace").lower().split())
         hidden = collections.Counter({word: count for (level, _), words in _find(rules, undone).items() if level == HIGH
@@ -508,8 +519,7 @@ def shortcut_reasons(command):
 def scan_program(data):
     """Search the text inside a program, DLL, shortcut or installer."""
     report = Report()
-    wide = data.replace(b"\0", b"")  # turns UTF-16 text into plain text
-    report.text = "\n".join(strings(data, 6) + strings(wide, 6) + _packed_texts(data))
+    report.text = "\n".join(program_texts(data) + _packed_texts(data))
     report.hits = {key: hits for key, hits in _find(RULES, report.text).items() if key[0] == HIGH}
     report.urls = _urls(report.text)
     return report

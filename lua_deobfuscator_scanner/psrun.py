@@ -7,10 +7,12 @@ import base64
 import binascii
 import collections
 import fnmatch
+import hashlib
 import re
 import zlib
 
-from .little import MAX_LOOK, MAX_TEXT, Enough, Notes, Stop, Unknown, Vague, cost, pattern, quick, shown
+from . import ciphers
+from .little import MAX_LOOK, MAX_TEXT, WHOLE_DATA, Enough, Notes, Stop, Unknown, Vague, cost, pattern, quick, shown
 
 
 class Broken(Exception):
@@ -40,6 +42,14 @@ class Table(dict):
     __hash__ = object.__hash__
 
 
+class Tool(Table):
+    """An object of .NET that decrypts, makes keys or keeps a password. What the script sets, such as ``Key``, is in the table."""
+
+    def __init__(self, kind, **given):
+        super().__init__(given)
+        self.kind, self.at = kind, 0
+
+
 class Block:
     """``{ ... }`` or a function."""
 
@@ -52,6 +62,7 @@ class Stream:
 
     def __init__(self, kind, data=None):
         self.kind, self.data, self.at = kind, data if data is not None else [], 0
+        self.to = None  # for a CryptoStream: where the decrypted data goes, and what decrypts it
 
 
 class Scope:
@@ -61,6 +72,8 @@ class Scope:
         self.names, self.up = {}, up
 
 
+#: How a script calls the file that it stands in. ``%~f0`` comes from batch files.
+_ITSELF = re.compile(r"%~?\w*0(?!\w)|PSCommandPath|MyInvocation", re.I)
 _KNOWN = {"shellid": "Microsoft.PowerShell", "pshome": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0", "verbosepreference": "SilentlyContinue",
           "true": True, "false": False, "null": None, "ofs": " ", "maximumdrivecount": 4096, "errorview": "NormalView", "erroractionpreference": "Continue"}
 _KNOWN_ENV = {"comspec": "C:\\Windows\\system32\\cmd.exe", "public": "C:\\Users\\Public", "systemroot": "C:\\Windows", "windir": "C:\\Windows",
@@ -70,7 +83,8 @@ _ALIASES = {"%": "foreach-object", "foreach": "foreach-object", "?": "where-obje
             "write": "write-output", "gv": "get-variable", "sv": "set-variable", "set": "set-variable", "sal": "set-alias", "new-alias": "set-alias", "nal": "set-alias",
             "gcm": "get-command", "gal": "get-alias", "select": "select-object", "sort": "sort-object", "icm": "invoke-command", "pwsh": "powershell",
             "powershell.exe": "powershell", "pwsh.exe": "powershell", "si": "set-item", "gci": "get-childitem", "gi": "get-item", "item": "get-item",
-            "variable": "get-variable", "new-variable": "set-variable", "nv": "set-variable", "childitem": "get-childitem", "dir": "get-childitem", "ls": "get-childitem"}
+            "variable": "get-variable", "new-variable": "set-variable", "nv": "set-variable", "childitem": "get-childitem", "dir": "get-childitem", "ls": "get-childitem",
+            "gc": "get-content", "cat": "get-content", "type": "get-content"}
 #: Commands that scripts look up with a pattern such as ``gcm *ke-e*``, the most likely ones first.
 _COMMANDS = ("Invoke-Expression", "New-Object", "Invoke-WebRequest", "Invoke-RestMethod", "Start-Process", "Invoke-Command", "Set-Alias", "Get-Variable", "Set-Variable",
              "Start-Sleep", "ForEach-Object", "Where-Object", "Get-Command", "Get-Content", "Set-Content", "Write-Output", "Write-Host", "Out-String", "Out-Null", "Out-File")
@@ -157,6 +171,11 @@ def data_of(value):
     """Bytes from a list of numbers."""
     if isinstance(value, Stream):
         value = value.data
+    if type(value) is list:
+        try:
+            return bytes(value)
+        except (TypeError, ValueError):
+            pass
     return bytes([whole(v) & 255 for v in items_of(value)])
 
 
@@ -166,6 +185,38 @@ def _decode64(text):
         return list(base64.b64decode(text, validate=True))
     except (binascii.Error, ValueError):
         raise Vague from None
+
+
+_CIPHERS = {**dict.fromkeys(("aes", "aesmanaged", "aescryptoserviceprovider", "aescng", "rijndael", "rijndaelmanaged"), "aes"),
+            **dict.fromkeys(("des", "descryptoserviceprovider", "tripledes", "tripledescryptoserviceprovider", "tripledescng"), "des")}
+_HASH = re.compile(r"(md5|sha1|sha256|sha384|sha512)(?:cng|managed|cryptoserviceprovider)?")
+_PADDINGS = {"1": "none", "2": "pkcs7", "3": "zeros", "4": "ansix923", "5": "iso10126"}
+
+
+def _last_word(value, usual, numbers):
+    """``[CipherMode]::CBC``, ``"CBC"`` or 1"""
+    found = re.search(r"(\w+)\W*$", text_of(value)) if value is not None else None
+    word = found[1].lower() if found else usual
+    return numbers.get(word, word)
+
+
+def _tool(short, name=""):
+    """An object for a class of ``System.Security.Cryptography``, or None."""
+    short = name.lower().replace("-", "").rpartition(".")[2] if short in ("symmetricalgorithm", "hashalgorithm") else short
+    if short in _CIPHERS:
+        return Tool("cipher", sort=_CIPHERS[short])
+    found = _HASH.fullmatch(short)
+    return Tool("hash", sort=found[1]) if found else None
+
+
+def _known_bytes(value):
+    """Bytes of a key, or of a text as UTF-8."""
+    return value.encode("utf-8") if isinstance(value, str) else data_of(value)
+
+
+def _decrypted(tool, data):
+    iv = data_of(tool["iv"]) if tool["mode"] != "ecb" else b""
+    return ciphers.decrypt(tool["sort"], tool["mode"], data_of(tool["key"]), iv, data, tool["padding"])
 
 
 def _inflate(data, wrap):
@@ -299,9 +350,11 @@ class _Reader:
                 break
             start = self.i
             try:
+                self.closed = False
                 found.append(self.statement())
+                closed = self.closed
                 self.skip()
-                if not (self.i >= self.size or self.code[self.i] in "\n;" or end and self.at(end)):
+                if not (closed or self.i >= self.size or self.code[self.i] in "\n;" or end and self.at(end)):
                     raise Broken
             except Broken:
                 if self.depth > 1:
@@ -376,6 +429,8 @@ class _Reader:
             self.i += len(word)
             made = do()
             if made:
+                # after "}" of a function or loop the next statement can follow at once
+                self.closed = word not in ("return", "throw", "break", "continue", "do") and self.code[max(start, self.i - 200):self.i].rstrip()[-1:] == "}"
                 return made
             self.i = start
         return self.pipeline_statement()
@@ -1722,12 +1777,16 @@ class _Run:
                 return Type(f"encoding::{name}")
             if sort == "string" and lower == "empty":
                 return ""
+            if sort == "environment" and lower == "newline":
+                return "\r\n"
             if sort in ("char", "int", "int32", "byte") and lower == "maxvalue":
                 return {"char": 65535, "byte": 255}.get(sort, 2147483647)
             return Type(f"{sort}::{name}") if sort in ("regexoptions", "compressionmode") else Unknown(f"[{value}]::{name}")
         if isinstance(value, Table):
             if lower in value:
                 return value[lower]
+            if isinstance(value, Tool):
+                raise Vague
             return list(value) if lower == "keys" else list(value.values()) if lower == "values" else len(value) if lower == "count" else None
         if lower in ("length", "count", "longlength"):
             return len(value.data) if isinstance(value, Stream) else len(value) if isinstance(value, (str, list)) else 1
@@ -1753,12 +1812,17 @@ class _Run:
 
     def method(self, value, name, args, static, scope):
         lower = name.lower()
-        self.notes.pay(cost(lower, value.data if isinstance(value, Stream) else value, *args) if not isinstance(value, Type) or not args else cost("", *args))
+        if isinstance(value, Type) and args and lower not in WHOLE_DATA:
+            self.notes.pay(cost("", *args))
+        else:
+            self.notes.call(lower, value.data if isinstance(value, Stream) else value, *args)
         try:
             if isinstance(value, Type):
                 return self.static(value, name, args, scope)
             if isinstance(value, Unknown):
                 raise Vague
+            if isinstance(value, Tool):
+                return self.tool(value, lower, args)
             if isinstance(value, Block):
                 if lower in ("invoke", "invokereturnasis", "invokewithcontext"):
                     return self.enter(value, args, scope)
@@ -1808,9 +1872,68 @@ class _Run:
             return Block([], self.read(text_of(args[0])), scope, text_of(args[0]))
         if lower == "new" and short != "string":
             return self.create(sort, args)
+        if short == "file" and lower in ("readalltext", "readalllines", "readlines", "readallbytes"):
+            own = self.own_text(args[0])
+            return own if lower == "readalltext" else list(own.encode("utf-8", "replace")) if lower == "readallbytes" else own.splitlines()
         if any([isinstance(arg, Unknown) for arg in args]):
             raise Vague
-        return _STATICS[f"{short}::{lower}"](self, *args)
+        if lower == "create" and _tool(short, text_of(args[0]) if args else ""):
+            return _tool(short, text_of(args[0]) if args else "")
+        if lower == "hashdata" and _tool(short):
+            return self.tool(_tool(short), "computehash", args)
+        if short == "marshal":
+            if lower.startswith("securestringto") and isinstance(args[0], Tool):
+                return args[0]
+            if lower.startswith("ptrtostring") and isinstance(args[0], Tool):
+                return args[0]["password"]
+        found = _STATICS[f"{short}::{lower}"](self, *args)
+        if lower == "frombase64string":
+            self.notes.keep(found)
+        return found
+
+    def own_text(self, path):
+        """The text of the file that is being checked, when the script reads itself."""
+        if self.notes.own is None or not _ITSELF.search(text_of(path)):
+            raise Vague
+        self.notes.pay(len(self.notes.own))
+        return self.notes.own
+
+    def tool(self, value, name, args):
+        """Methods of objects that decrypt or make keys."""
+        if name in ("dispose", "clear", "close", "reset"):
+            return None
+        if value.kind == "cipher" and name == "createdecryptor":
+            key, iv = args if len(args) == 2 else (value.get("key"), value.get("iv"))
+            mode = _last_word(value.get("mode"), "cbc", {"1": "cbc", "2": "ecb"})
+            if isinstance(key, Unknown) or key is None or mode != "ecb" and (isinstance(iv, Unknown) or iv is None):
+                raise Vague
+            return Tool("decryptor", sort=value["sort"], mode=mode, key=key, iv=iv, padding=_last_word(value.get("padding"), "pkcs7", _PADDINGS))
+        if value.kind == "decryptor" and name == "transformfinalblock":
+            data, at, size = args
+            return self.unlocked(value, data_of(data)[whole(at):whole(at) + whole(size)])
+        if value.kind == "hash" and name == "computehash":
+            data = data_of(args[0])[args[0].at if isinstance(args[0], Stream) else 0:]
+            return list(hashlib.new(value["sort"], data).digest())
+        if value.kind == "derive" and name == "getbytes":
+            size = whole(args[0])
+            value.at += size
+            self.notes.spend(value["rounds"] * 40 * (value.at // 20 + 1))
+            return list(ciphers.slow_key(value["sort"], value["password"], value["salt"], value["rounds"], value.at)[-size:])
+        if value.kind == "login" and name == "getnetworkcredential":
+            return value
+        raise Vague
+
+    def unlocked(self, tool, data):
+        self.notes.decrypting(tool["sort"], len(data))
+        found = _decrypted(tool, data)
+        self.notes.unlocked(found)
+        return self.opened(list(found))
+
+    def opened(self, data):
+        """Data that was just decrypted or unpacked."""
+        self.notes.pay(len(data))
+        self.notes.keep(data)
+        return data
 
     def listed(self, items, name, args, scope):
         if name in ("foreach", "where") and args and isinstance(args[0], Block):
@@ -1842,8 +1965,20 @@ class _Run:
         if short in ("deflatestream", "gzipstream", "zlibstream") and isinstance(first, Stream):
             if "decompress" in text_of(args[1]).lower() if len(args) > 1 else True:
                 data = _inflate(data_of(first)[first.at:], {"deflatestream": -15, "gzipstream": 47, "zlibstream": 47}[short])
-                self.notes.pay(len(data))
-                return Stream("stream", data)
+                return Stream("stream", self.opened(data))
+        if short == "cryptostream" and isinstance(first, Stream) and isinstance(args[1], Tool):
+            if "write" in text_of(args[2]).lower():
+                found = Stream("stream", [])
+                found.to = first, args[1]
+                return found
+            return Stream("stream", self.unlocked(args[1], data_of(first)[first.at:]))
+        if _tool(short):
+            return _tool(short)
+        if short == "rfc2898derivebytes" and isinstance(args[1], (str, list)):
+            sort = _last_word(args[3] if len(args) > 3 else None, "sha1", {})
+            return Tool("derive", password=_known_bytes(first), salt=_known_bytes(args[1]), rounds=whole(args[2]) if len(args) > 2 else 1000, sort=sort)
+        if short in ("pscredential", "networkcredential") and len(args) > 1:
+            return Tool("login", username=first, password=args[1]["password"] if isinstance(args[1], Tool) else args[1])
         if short == "stringbuilder":
             return Stream(short, [text_of(first)] if isinstance(first, str) else [])
         if short in ("arraylist", "list", "queue", "stack"):
@@ -1898,22 +2033,31 @@ class _Run:
             value.at += 1
             return data[value.at - 1] if value.at <= len(data) else -1
         if name == "write":
-            data.extend(items_of(args[0])[whole(args[1]):whole(args[1]) + whole(args[2])] if len(args) > 2 else items_of(args[0]))
+            new = items_of(args[0])[whole(args[1]):whole(args[1]) + whole(args[2])] if len(args) > 2 else items_of(args[0])
+            self.notes.spend(10 * len(new))
+            data.extend(new)
             return None
         if name == "copyto":
             args[0].data.extend(data[value.at:])
             return None
-        if name in ("close", "dispose", "flush", "seek", "setlength", "writebyte"):
+        if name in ("close", "dispose", "flush", "seek", "setlength", "writebyte", "flushfinalblock"):
+            if value.to and name in ("close", "dispose", "flushfinalblock"):
+                (to, tool), value.to = value.to, None
+                to.data.extend(self.unlocked(tool, data_of(data)))
             return None
         raise Vague
 
     # --- commands ---
 
     def shown(self, args):
-        return [("-" + arg) if isinstance(arg, Param) else shown(arg, lambda v: "{" + v.name[:2000] + "}" if isinstance(v, Block) else f"[{v}]" if isinstance(v, Type) else text_of(v)[:500]) for arg in args[:60]]
+        return [("-" + arg) if isinstance(arg, Param) else shown(arg, lambda v: "{" + v.name[:2000] + "}" if isinstance(v, Block) else f"[{v}]" if isinstance(v, Type) else text_of(v[:300] if type(v) is list else v)[:500]) for arg in args[:60]]
 
     def unknown_call(self, path, args, text):
         self.outside += 1
+        for arg in args:
+            if type(arg) is list and len(arg) > 200 and arg[0] == 77 and arg[1] == 90:
+                self.notes.spend(10 * len(arg))
+                self.notes.keep(data_of(arg))
         if text or any([isinstance(a, str) and a or isinstance(a, Unknown) and a.text for arg in args for a in items_of(arg)]):
             self.notes.add(path)
             text = True
@@ -2082,6 +2226,25 @@ class _Run:
         name = named["name"] if "name" in named else rest.pop(0)
         self.aliases[text_of(name).lower()] = text_of(named["value"] if "value" in named else rest[0])
 
+    def c_get_content(self, args, given, scope):
+        named, rest = self.plain(args, "path", "literalpath", "tail", "last", "totalcount", "head", "first", "encoding", "delimiter", "readcount")
+        own = self.own_text(named.get("path", named.get("literalpath", rest[0] if rest else "")))
+        lines = own.splitlines()
+        last, first = named.get("tail", named.get("last")), named.get("totalcount", named.get("head", named.get("first")))
+        lines = lines[-whole(last):] if last is not None else lines[:whole(first)] if first is not None else lines
+        return own if "raw" in named else lines
+
+    def c_convertto_securestring(self, args, given, scope):
+        named, rest = self.plain(args, "string", "key", "securekey")
+        text = text_of(named.get("string", rest[0] if rest else given[0] if given else ""))
+        if "key" in named:
+            text = ciphers.secure_string(text, data_of(named["key"]))
+            self.notes.add(text)
+            self.notes.unlocked(text.encode("utf-8", "replace"))
+        elif not any(name.startswith("a") for name in named):
+            raise Vague
+        return Tool("secure", password=text)
+
     def c_get_command(self, args, given, scope):
         named, rest = self.plain(args, "name", "commandtype")
         name = text_of(named.get("name", rest[0] if rest else ""))
@@ -2241,9 +2404,10 @@ class _Run:
             self.depth -= 4
 
 
-def undo(code, notes=None):
-    """(what the script does with the texts that it made, whether all of it could be read)"""
+def undo(code, notes=None, names=None):
+    """(what the script does with the texts that it made, whether all of it could be read). ``names`` are its environment variables."""
     run = _Run(notes)
+    run.top.names.update({"env:" + name: value for name, value in (names or {}).items()})
     done = True
     try:
         run.read(code.lstrip("\ufeff"))(run.top, [])
