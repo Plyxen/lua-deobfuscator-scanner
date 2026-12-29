@@ -548,7 +548,7 @@ def embedded(source):
         sort = files.kind(data)
         if not packed and sort in ("text", "binary"):
             continue
-        if sort in ("LUA BYTECODE", "LUAJIT BYTECODE"):
+        if sort in files.COMPILED_LUA:
             results.append(compiled_lua(data, f", in line {line}"))
             continue
         texts = [data.decode("utf-8", "replace")] if sort == "text" else strings(data, 6)
@@ -658,7 +658,7 @@ PARTS = ("Hidden file", "Scrambled text", "Packed code")
 def unpack(source, name=""):
     """Open whatever is known in a script. ``name`` tells the language when the script is not Lua."""
     sort = files.kind(source)
-    if sort in ("LUA BYTECODE", "LUAJIT BYTECODE"):
+    if sort in files.COMPILED_LUA:
         return [compiled_lua(source)]
     if sort == "PYTHON BYTECODE":
         return compiled_python(source)

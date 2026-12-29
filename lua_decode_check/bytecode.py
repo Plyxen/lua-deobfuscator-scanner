@@ -1,4 +1,4 @@
-"""Read the text in compiled Lua: PUC Lua 5.1 to 5.4 and LuaJIT 2. Nothing is loaded or run.
+"""Read the text in compiled Lua: PUC Lua 5.0 to 5.5, LuaJIT 2 and Luau (Roblox). Nothing is loaded or run.
 
 ``read(data)`` returns (version, functions). A function is the list of its texts: string constants, which
 include the names of everything it calls, then the names of its variables when the file still has them.
@@ -234,6 +234,251 @@ class _LuaJIT(_Reader):
             self.pos = end
 
 
+class _Lua50(_Reader):
+    """Lua 5.0, where the names come before the constants and the code comes last."""
+
+    def __init__(self, data):
+        super().__init__(data, 5)
+        self.order = "<" if self.byte() else ">"
+        self.int, self.size_t, self.instruction = self.take(3)
+        self.take(4)  # how the parts of an instruction are laid out
+        self.float = self.byte()
+        self.take(self.float)
+
+    def string(self):
+        return self.take(self.number(self.size_t))[:-1]
+
+    def function(self, depth=0):
+        if depth > 200:
+            raise Damaged("nested too deeply")
+        self.string()  # name of the source file
+        self.take(self.int + 4)
+        self.take(self.count(self.int) * self.int)  # line numbers
+        names, here = [], []
+        for _ in range(self.count(self.int)):
+            names.append(self.string())
+            self.take(2 * self.int)
+        names.extend(self.string() for _ in range(self.count(self.int)))
+        for _ in range(self.count(self.int)):
+            kind = self.byte()
+            if kind == 3:
+                self.take(self.float)
+            elif kind == 4:
+                here.append(self.string())
+            elif kind:
+                raise Damaged(f"unknown constant type {kind}")
+        self.functions.append(here)
+        here.extend(names)
+        for _ in range(self.count(self.int)):
+            self.function(depth + 1)
+        self.take(self.count(self.int) * self.instruction)
+
+
+class _Lua55(_Reader):
+    """Lua 5.5, which writes every text once and later only its number."""
+
+    def __init__(self, data):
+        super().__init__(data, 5)
+        if self.byte():
+            raise Damaged("compiled Lua in a changed format of its own")
+        self.take(6)
+        self.int = self.byte()
+        # a known negative number shows the byte order
+        self.order = "<" if self.take(self.int)[-1:] == b"\xff" else ">"
+        self.instruction = self.byte()
+        self.take(self.instruction)
+        self.take(self.byte())
+        self.float = self.byte()
+        self.take(self.float)
+        if not self.int or not self.instruction:
+            raise Damaged("unknown number size")
+        self.saved = []
+
+    def varint(self):
+        value = 0
+        for _ in range(10):
+            c = self.byte()
+            value = value << 7 | c & 127
+            if c < 128:
+                return value
+        raise Damaged("unlikely number")
+
+    def items(self):
+        value = self.varint()
+        if value > MAX_ITEMS:
+            raise Damaged("unlikely number of items")
+        return value
+
+    def align(self, size):
+        self.take(-self.pos % size)
+
+    def string(self):
+        size = self.varint()
+        if size:
+            self.saved.append(self.take(size)[:-1])
+            return self.saved[-1]
+        number = self.varint()
+        if number > len(self.saved):
+            raise Damaged("a text that does not exist")
+        return self.saved[number - 1] if number else b""
+
+    def function(self, depth=0):
+        if depth > 200:
+            raise Damaged("nested too deeply")
+        self.varint()
+        self.varint()
+        self.take(3)
+        steps = self.items()
+        self.align(self.instruction)
+        self.take(steps * self.instruction)
+        here = []
+        for _ in range(self.items()):
+            kind = self.byte()
+            if kind == 3:
+                self.varint()
+            elif kind == 19:
+                self.take(self.float)
+            elif kind in (4, 20):
+                here.append(self.string())
+            elif kind not in (0, 1, 17):
+                raise Damaged(f"unknown constant type {kind}")
+        self.functions.append(here)
+        upvalues = self.items()
+        self.take(3 * upvalues)
+        for _ in range(self.items()):
+            self.function(depth + 1)
+        self.string()  # name of the source file
+        self.take(self.items())  # line numbers
+        lines = self.items()
+        if lines:
+            self.align(self.int)
+            self.take(lines * 2 * self.int)
+        for _ in range(self.items()):
+            here.append(self.string())
+            self.varint()
+            self.varint()
+        if self.varint():
+            here.extend(self.string() for _ in range(upvalues))
+
+
+class _Luau(_Reader):
+    """Luau, the Lua of Roblox. It has no mark at its start, so everything in it has to fit."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.version = self.byte()
+        if not 3 <= self.version <= 14 and self.version != 100:
+            raise Damaged(f"Luau code of an unknown version ({self.version})")
+        self.types = self.byte() if self.version > 3 else 0
+        if self.version > 3 and not 1 <= self.types <= 3:
+            raise Damaged("Luau code with unknown types")
+        self.texts = [b""]
+        for _ in range(self.items()):
+            self.texts.append(self.take(self.uleb()))
+        if self.types == 3:
+            while self.byte():
+                self.string()
+
+    def items(self):
+        value = self.uleb()
+        if value > len(self.data):  # everything takes at least one byte
+            raise Damaged("unlikely number of items")
+        return value
+
+    def string(self):
+        number = self.uleb()
+        if number >= len(self.texts):
+            raise Damaged("a text that does not exist")
+        return self.texts[number]
+
+    def constant(self, here):
+        kind = self.byte()
+        if kind == 3:
+            here.append(self.string())
+        elif kind in (0, 1, 2, 4, 7, 9, 11):
+            # nothing, yes or no, number, name that is looked up, direction, whole number, direction
+            if kind == 9:
+                self.take(1)
+                self.uleb()
+            else:
+                self.take({0: 0, 1: 1, 2: 8, 4: 4, 7: 16, 11: 32}[kind])
+        elif kind == 5:
+            for _ in range(self.items()):
+                self.uleb()
+        elif kind == 6:
+            self.uleb()
+        elif kind == 8:
+            for _ in range(self.items()):
+                self.uleb()
+                self.take(4)
+        elif kind == 10:
+            self.uleb()
+            private, methods = self.take(2)
+            members = self.items() + self.items() - private - methods
+            for _ in range(members):
+                self.uleb()
+        else:
+            raise Damaged(f"unknown constant type {kind}")
+
+    def function(self):
+        size = self.uleb() if self.version >= 12 else 0
+        end = self.pos + size
+        self.take(4)
+        if self.version >= 4:
+            self.take(1)
+            self.take(self.uleb())
+        steps = self.items()
+        self.take(4 * steps)
+        here = []
+        for _ in range(self.items()):
+            self.constant(here)
+        for _ in range(self.items()):
+            self.uleb()
+        self.uleb()
+        names = [self.string()]
+        if self.byte():
+            gap = self.byte()
+            if gap > 31:
+                raise Damaged("wrong line numbers")
+            self.take(steps + 4 * ((steps - 1 >> gap) + 1))
+        if self.byte():
+            for _ in range(self.items()):
+                names.append(self.string())
+                self.uleb()
+                self.uleb()
+                self.take(1)
+            names.extend(self.string() for _ in range(self.items()))
+        if self.version >= 12:
+            if end < self.pos or end > len(self.data):
+                raise Damaged("wrong size of a function")
+            self.pos = end
+        elif self.version >= 11:
+            for _ in range(self.items()):
+                self.take(1)
+                self.uleb()
+        self.functions.append(here + names)
+
+    def read(self):
+        count = self.items()
+        for _ in range(count):
+            self.function()
+        if self.uleb() >= count or self.pos != len(self.data):
+            raise Damaged("it does not end where it should")
+        used = {t for f in self.functions for t in f}
+        self.functions[-1].extend(t for t in self.texts[1:] if t not in used)
+
+
+def is_luau(data):
+    """Whether this is compiled Luau. It is only believed when all of it can be read."""
+    if len(data) < 12 or not (3 <= data[0] <= 14 or data[0] == 100) or data[0] > 3 and not 1 <= data[1] <= 3:
+        return False
+    try:
+        _Luau(data).read()
+    except Damaged:
+        return False
+    return True
+
+
 def read(data):
     try:
         if data[:3] == b"\x1bLJ":
@@ -241,9 +486,16 @@ def read(data):
             reader.read()
             version = "LuaJIT 2.0" if reader.version == 1 else "LuaJIT 2.1"
         elif data[:4] == b"\x1bLua":
-            reader = _Lua(data)
+            old = data[4:5]
+            reader = _Lua50(data) if old == b"\x50" else _Lua55(data) if old == b"\x55" else _Lua(data)
+            if old == b"\x55":
+                reader.byte()  # number of upvalues
             reader.function()
-            version = f"Lua {reader.version >> 4}.{reader.version & 15}"
+            version = f"Lua {data[4] >> 4}.{data[4] & 15}"
+        elif data[:1] and not data.startswith(b"\x1b"):
+            reader = _Luau(data)
+            reader.read()
+            version = "Luau"
         else:
             raise Damaged("not compiled Lua")
     except (IndexError, struct.error, RecursionError) as error:

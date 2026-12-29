@@ -284,6 +284,110 @@ def luajit(functions, stripped=False):
     return out + b"\0"
 
 
+def lua50(functions, order="<", size_t=4):
+    def count(number):
+        return _sized(number, 4, order)
+
+    def text(value):
+        value = value.encode()
+        return _sized(len(value) + 1, size_t, order) + value + b"\0"
+
+    def function(constants, variables, inner=()):
+        items = [b"\x04" + text(t) for t in constants] + [b"\0", b"\x03" + bytes(8)]
+        names = count(len(variables)) + b"".join(text(v) + count(0) * 2 for v in variables)
+        return text("@a.lua") + count(0) + bytes(4) + count(3) + bytes(12) + names + count(1) + text("up") + \
+            count(len(items)) + b"".join(items) + count(len(inner)) + b"".join(inner) + count(3) + bytes(12)
+
+    head = b"\x1bLua\x50" + bytes([order == "<", 4, size_t, 4, 6, 8, 9, 9, 8]) + struct.pack(order + "d", 3.14159265358979323846e7)
+    return head + function(*functions[0], inner=[function(*f) for f in functions[1:]])
+
+
+def lua55(functions, order="<"):
+    """Every text is written once; after that only its number stands there."""
+    out = bytearray(b"\x1bLua\x55\0\x19\x93\r\n\x1a\n")
+    sort = "little" if order == "<" else "big"
+    out += b"\4" + (-0x5678).to_bytes(4, sort, signed=True) + b"\4" + (0x12345678).to_bytes(4, sort)
+    out += b"\x08" + (-0x5678).to_bytes(8, sort, signed=True) + b"\x08" + struct.pack(order + "d", -370.5) + b"\1"
+    saved = {}
+
+    def count(*numbers):
+        for number in numbers:
+            part = [number & 127]
+            while number > 127:
+                number >>= 7
+                part.append(number & 127 | 128)
+            out.extend(reversed(part))
+
+    def text(value):
+        if value in saved:
+            return count(0, saved[value])
+        saved[value] = len(saved) + 1
+        count(len(value.encode()) + 1)
+        out.extend(value.encode() + b"\0")
+
+    def align():
+        out.extend(bytes(-len(out) % 4))
+
+    def function(constants, variables, inner=()):
+        count(0, 300)
+        out.extend(bytes(3))
+        count(3)
+        align()
+        out.extend(bytes(12))
+        count(len(constants) + 4)
+        for value in constants:
+            out.append(4 if len(value) < 41 else 20)
+            text(value)
+        out.extend(b"\0\x11\x03\x81\x01\x13" + bytes(8))
+        count(1)
+        out.extend(bytes(3))
+        count(len(inner))
+        for f in inner:
+            function(*f)
+        text("@a.lua")
+        count(3)
+        out.extend(bytes(3))
+        count(1)
+        align()
+        out.extend(bytes(8))
+        count(len(variables))
+        for value in variables:
+            text(value)
+            count(0, 3)
+        count(1)
+        text("_ENV")
+
+    function(*functions[0], inner=functions[1:])
+    return bytes(out)
+
+
+def luau(functions, version=6, types=3):
+    """Compiled code of Roblox: one list of texts, then the functions, the main one last."""
+    texts = []
+
+    def text(value):
+        if value not in texts:
+            texts.append(value)
+        return _uleb(texts.index(value) + 1)
+
+    bodies = []
+    for constants, variables in reversed(functions):
+        items = [b"\3" + text(t) for t in constants]
+        items += [b"\0", b"\1\1", b"\2" + bytes(8), b"\4" + bytes(4), b"\5\2\0\1", b"\6\0"]
+        items += [b"\7" + bytes(16)] if version >= 5 else []
+        items += [b"\x08\1\0" + bytes(4)] if version >= 7 else []
+        body = bytes([2, 0, 1, 1]) + (b"\0" + _uleb(3) + bytes(3) if version >= 4 else b"")
+        body += _uleb(5) + bytes(20) + _uleb(len(items)) + b"".join(items) + b"\1\0" + _uleb(300) + b"\0"
+        body += b"\1\1" + bytes(5 + 4 * 3)
+        body += b"\1" + _uleb(len(variables)) + b"".join(text(v) + b"\0\5\1" for v in variables) + b"\1" + text("up")
+        body += b"\1\0\3" if version >= 11 else b""
+        bodies.append(_uleb(len(body) + 2) + body + b"\0\0" if version >= 12 else body)
+    kinds = b"\1" + text("Vector3") + b"\0" if version >= 4 and types == 3 else b""
+    out = bytes([version]) + (bytes([types]) if version >= 4 else b"") + _uleb(len(texts))
+    out += b"".join(_uleb(len(t.encode())) + t.encode() for t in texts) + kinds
+    return out + _uleb(len(bodies)) + b"".join(bodies) + _uleb(len(bodies) - 1)
+
+
 # --- compiled Python and PyInstaller; the code is only compiled, never run ---
 
 def code(source):

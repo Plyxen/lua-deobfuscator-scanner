@@ -14,7 +14,7 @@ import threading
 import zipfile
 import zlib
 
-from . import carriers, python
+from . import bytecode, carriers, python
 
 MAX_FILE = 60_000_000      # bytes read from one file
 MAX_ARCHIVE = 500_000_000  # bytes unpacked from one top-level archive
@@ -39,7 +39,9 @@ MAGIC = (
     (b"OTTO", "font"),
 )
 #: Kinds that deserve a look when they turn up in a folder of scripts.
-ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER", "JAVA CLASS", "LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"}
+ODD = {"WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER", "JAVA CLASS", "LUA BYTECODE", "LUAJIT BYTECODE",
+       "LUAU BYTECODE", "PYTHON BYTECODE"}
+COMPILED_LUA = ("LUA BYTECODE", "LUAJIT BYTECODE", "LUAU BYTECODE")
 #: Kinds that are not read as a script.
 OTHER_ARCHIVES = {"rar", "7z", "cab", "gz", "bz2", "xz", "tar", "iso"}
 NOT_SCRIPTS = OTHER_ARCHIVES | {"zip", "png", "font", "WINDOWS PROGRAM", "LINUX PROGRAM", "SHORTCUT", "MSI INSTALLER",
@@ -60,6 +62,8 @@ def kind(data):
         return "JAVA CLASS"
     if python.version(data):
         return "PYTHON BYTECODE"
+    if bytecode.is_luau(data):
+        return "LUAU BYTECODE"
     if utf16(data):
         return "text"
     return "binary" if b"\0" in data[:4000] else "text"

@@ -6,7 +6,8 @@ import os
 import re
 
 from . import carriers, files
-from .luatext import split_comments, strings, unescape
+from .fold import fold
+from .luatext import literals, split_comments, strings, unescape
 from .unpack import PARTS, unpack
 
 #: NOTE findings are normal enough not to be an alarm, but the user should know about them.
@@ -26,7 +27,7 @@ RULES = (
      r"discord(?:canary|ptb)?[\\/]+(?:local|leveldb)|CryptUnprotectData|[\\/]Local State\b", re.I),
     (HIGH, "can send data to a chat or upload site",
      r"discord(?:app)?\.com/api/(?:v\d+/)?webhooks|api\.telegram\.org|pastebin\.com/api|transfer\.sh|anonfiles|"
-     r"\bngrok\b|webhook\.site", re.I),
+     r"\bngrok\b|webhook\.site|guilded\.gg/webhooks|webhook\.lewisakura\.moe|hooks\.hyra\.io", re.I),
     (HIGH, "runs downloaded text as code",
      r"(?:(?<![\w.:])load|_G\.load|\bloadstring)\s*\(\s*(?:game\s*:\s*HttpGet|http\.\w+|network\.\w+|\w*(?:response|body)\w*\b|\w+\.body\b)", re.I),
     (HIGH, "turns off protection",
@@ -53,6 +54,26 @@ RULES = (
     (INFO, "runs text as code", r"\bloadstring\b|(?<![\w.:])load\s*\(|\bsetfenv\b|string\.dump", 0),
     (INFO, "calls native code", r"\bffi\.(?:cast|load|cdef)|vtable_bind|create_interface", 0),
 )
+_RUN = r"(?<![\w.:])(?:_G\.)?(?:load|loadstring|RunString(?:Ex)?|CompileString)\s*\(\s*"
+#: A function whose own argument is run as code soon after: function(a, b) ... load(b)
+_RUNS_ITS_ARGUMENT = (r"(?=\s*\(?(?:[^()]|\([^()]{0,200}\)){0,300}?\bfunction\s*\((?:\s*\w+\s*,){0,6}?\s*(\w+)\s*[,)]"
+                      r"(?:(?!\bfunction\b)[\s\S]){0,500}?" + _RUN + r"\1\b)")
+#: Only for Lua: the web functions, events and backdoors of Garry's Mod, FiveM and Roblox.
+LUA_RULES = (
+    (HIGH, "runs downloaded text as code",
+     _RUN + r"(?:(?:syn|fluxus|http)\.request|http_request|request|(?:game|HttpService)\s*[:.]\s*\w*(?:HttpGet|GetAsync|RequestAsync)\w*)\b", 0),
+    (HIGH, "runs downloaded text as code",
+     r"\b(?:http\.(?:Fetch|Post|get|post|request)|HTTP|PerformHttpRequest\w*)\b" + _RUNS_ITS_ARGUMENT, 0),
+    (HIGH, "runs text that others send as code",
+     _RUN + r"net\.Read\w+|\b(?:RegisterNetEvent|RegisterServerEvent|AddEventHandler|net\.Receive|"
+     r"On(?:Server|Client)Event\s*:\s*Connect)\b" + _RUNS_ITS_ARGUMENT, 0),
+    (HIGH, "reads the Roblox login", r"\.ROBLOSECURITY\b", 0),
+    (NOTE, "runs a saved setting, a file or copied text as code", _RUN + r"(?:io\.open|file\.Read|LoadResourceFile)\b", 0),
+    (NOTE, "loads a Roblox module by its number, which its owner can change at any time", r"\brequire\s*\(?\s*\d{6,}", 0),
+    (INFO, "uses the web",
+     r"\bhttp\.(?:Fetch|Post)\b|\bPerformHttpRequest\w*|\bHttp(?:Get|Post)(?:Async)?\b|\bHttpService\b|\bhttp_request\b|\bsyn\.request\b", 0),
+    (INFO, "runs text as code", r"\bRunString(?:Ex)?\b|\bCompileString\b", 0),
+)
 #: Only for scripts that Windows or another program runs, where these are the usual ways to fetch and start malware.
 OTHER_RULES = (
     (HIGH, "downloads files",
@@ -76,7 +97,9 @@ PYTHON_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, 
 #: Names that stand apart in compiled and protected code but belong together.
 PAIRS = tuple(tuple(p.split(".")) for p in (
     "os.execute", "io.popen", "io.open", "os.remove", "string.dump", "http.get", "http.post", "http.request",
-    "network.get", "network.post", "ffi.load", "ffi.cast", "ffi.cdef"))
+    "network.get", "network.post", "ffi.load", "ffi.cast", "ffi.cdef", "http.Fetch", "http.Post", "net.ReadString"))
+#: The same for running what was just downloaded, where both names mean little else.
+CHAINS = tuple((a, b, f"{a}(game:{b}") for a in ("loadstring", "load") for b in ("HttpGet", "HttpGetAsync"))
 #: What makes a library module inside a program worth reading. Libraries often use the rest for good reasons.
 STRONG = ("can send data to a chat or upload site", "reads saved passwords, cookies or tokens", "looks for logins or wallets",
           "can record the screen, the camera or what you type", "spies on the user", "hides a command",
@@ -105,6 +128,7 @@ DOCUMENT_RULES = (
     (HIGH, "starts programs", r"\bDDEAUTO\b|\bDDE\s+[\"\\]", 0),
 )
 OTHER_SCRIPTS = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".wsf", ".hta", ".js", ".jse", ".mjs", ".py", ".pyw", ".sh", ".vba")
+LUA_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in LUA_RULES)
 OTHER_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in OTHER_RULES)
 RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in RULES)
 JAVA_RULES = tuple((level, name, re.compile(pattern, flags)) for level, name, pattern, flags in JAVA_RULES)
@@ -117,11 +141,13 @@ _BASE64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
 _HEX = re.compile(rb"(?<![0-9A-Za-z+/])(?:[0-9A-Fa-f]{2}){12,}(?![0-9A-Za-z+/])")
 _JOIN = re.compile(rb"([\"'])\s*\.\.\s*\1")
 _CHAR = re.compile(rb"\bchar\s*\(([\d\s,]{5,})\)")
-_CDEF = re.compile(rb"\bcdef\s*\(?\s*(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\[(=*)\[.*?\]\1\])", re.S)
+_CDEF = re.compile(rb"\bcdef\s{0,20}\(?\s{0,20}(?=[\"\'\[])")
 # with these a function can be reached without its name standing in the script
 _BY_NAME = re.compile(rb"\bffi\s*\.\s*(?:load|C\s*\[)|GetProcAddress|LoadLibrary|GetModuleHandle")
 _PACKED = re.compile(rb"[^\s\"']{3000,}")
 _CODE = re.compile(rb"\b(?:function|return|local|end)\b")
+MAX_NESTED = 6           # script inside a script inside a script ...
+MAX_INNER = 20_000_000   # bytes of such scripts in one file
 
 
 class Report:
@@ -194,8 +220,58 @@ def _find(rules, text):
     for level, name, pattern in rules:
         counter = collections.Counter(m[0] for m in pattern.finditer(text))
         if counter:
-            found[level, name] = counter
+            found.setdefault((level, name), collections.Counter()).update(counter)
     return found
+
+
+def _is_script(text):
+    return len(text) >= 24 and (len(_CODE.findall(text[:200_000])) >= 3 or b"loadstring" in text or b"RunString" in text)
+
+
+def _lua(code, opened):
+    """(layers, unpacked parts, what was left out) of plain Lua, also of the scripts that it carries inside."""
+    layers, parts, left, waiting, seen, size = [], [], set(), [(code, opened, 0)], {code}, 0
+    while waiting:
+        code, opened, depth = waiting.pop(0)
+        here = _layers(code)
+        first = 2  # the script itself, as it is and without escapes
+        pieces, whole = fold(code)
+        if not whole:
+            left.add("it puts together more text than this tool works out")
+        if pieces:
+            # apart, as each can be a script of its own; together, for the rules
+            here += [p for p in pieces if len(p) > 200]
+            here.append("\n".join(pieces))
+            here += filter(None, _decoded(here[-1].encode("utf-8", "replace")))
+        layers += here
+        if depth:
+            parts += opened
+        for text in here[first:] + [t for result in opened for t in result.texts if len(t) > 200]:
+            inner = text.encode("utf-8", "replace")
+            if inner in seen or not _is_script(inner):
+                continue
+            seen.add(inner)
+            size += len(inner)
+            if depth == MAX_NESTED or size > MAX_INNER:
+                left.add("it has more scripts packed inside each other than this tool opens")
+                break
+            inner = split_comments(inner)[0]
+            waiting.append((inner, unpack(inner), depth + 1))
+    return layers, parts, sorted(left)
+
+
+def _without_cdef(code):
+    """The code without what it declares for native use, or None when it declares nothing."""
+    places = [m.end() for m in _CDEF.finditer(code)]
+    if not places:
+        return None
+    ends = {start: end for start, end, _ in literals(code)}
+    parts, last = [], 0
+    for place in places:
+        if place >= last and place in ends:
+            parts += (code[last:place], b" ")
+            last = ends[place]
+    return b"".join([*parts, code[last:]]) if parts else None
 
 
 def _urls(text):
@@ -237,11 +313,18 @@ def scan(source, name=""):
     document = bool(_DOCUMENT.search(name))
     other = snake or java or document or ending in OTHER_SCRIPTS
     opened = unpack(source, name)
-    if sort in ("LUA BYTECODE", "LUAJIT BYTECODE", "PYTHON BYTECODE"):
+    if sort in (*files.COMPILED_LUA, "PYTHON BYTECODE"):
         code, comments, layers = b"", b"", []
     else:
         code, comments = (source, b"") if other else split_comments(source)
-        layers = _layers(code)
+        if other:
+            layers = _layers(code)
+        else:
+            layers, inner, left = _lua(code, opened)
+            report.blind += left
+            for result in inner:
+                result.label += ", in a script inside this one"
+            opened = opened + inner
     own = len(layers)
     for result in opened:
         report.protectors.append(result)
@@ -249,6 +332,7 @@ def scan(source, name=""):
         for texts in result.functions:
             here = set(texts)
             layers.extend(f"{a}.{b}" for a, b in PAIRS if a in here and b in here)
+            layers.extend(text for a, b, text in CHAINS if a in here and b in here)
         if not result.complete:
             report.blind.append(f"{result.protector}: " + (
                 "nearly all of its text was read, but not the order of its steps" if result.mostly
@@ -259,7 +343,7 @@ def scan(source, name=""):
             report.blind.append(f"{size // 1000} KB of packed data that this tool does not know")
     text = report.text = "\n".join(layers)
     rules = RULES + JAVA_RULES if java else RULES + DOCUMENT_RULES if document else \
-        RULES + OTHER_RULES if other else RULES
+        RULES + OTHER_RULES if other else RULES + LUA_RULES
     if ending == ".vba":
         rules += MACRO_RULES
     if snake:
@@ -280,8 +364,9 @@ def scan(source, name=""):
     if comments:
         report.off = {key: hits for key, hits in _find(rules, "\n".join(_layers(comments))).items()
                       if key[0] in (HIGH, NOTE) and not set(hits) <= set(report.hits.get(key, ()))}
-    if report.level == HIGH and not report.blind and not _BY_NAME.search(code) and _CDEF.search(code):
-        used = _find(rules, "\n".join(_layers(_CDEF.sub(b" ", code)) + layers[own:]))
+    rest = _without_cdef(code) if report.level == HIGH and not report.blind and not _BY_NAME.search(code) else None
+    if rest is not None:
+        used = _find(rules, "\n".join((_layers(rest) if other else _lua(rest, [])[0]) + layers[own:]))
         for key in [k for k in report.hits if k[0] == HIGH and k not in used]:
             report.declared[key] = report.hits.pop(key)
     report.urls = _urls(text)

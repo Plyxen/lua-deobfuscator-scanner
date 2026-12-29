@@ -17,6 +17,7 @@ ABILITIES = tuple((name, meaning, re.compile(pattern)) for name, meaning, patter
     ("Goes online", "can download or send data",
      r"\bURLDownloadTo\w+|\bInternet(?:Open|ReadFile)\w*|\bWinHttp\w+|\b(?:urlmon|wininet|winhttp|ws2_32)\b|"
      r"\bgamesense/(?:http|websockets)\b|\bhttp\.(?:get|post|request|put)\b|\bnetwork\.(?:get|post)\b|"
+     r"\bhttp\.(?:Fetch|Post)\b|\bPerformHttpRequest\w*|\bHttp(?:Get|Post)(?:Async)?\b|\bhttp_request\b|\bsyn\.request\b|"
      r"\bjava/net/(?:URL|Socket|http/HttpClient)\.|\bAsyncWebRequest\b|\bwebsockets?\b"),
     ("Opens links", "can open pages in the browser",
      r"\bOpenExternalBrowserURL\b|\bSteamOverlayAPI\b|\bopen_?url\b"),
@@ -39,7 +40,7 @@ ABILITIES = tuple((name, meaning, re.compile(pattern)) for name, meaning, patter
      r"\bffi\.(?:cast|load|cdef|C)\b|(?m:^ffi$)|\bvtable_\w+|\bcreate_interface\b"),
     ("Memory", "can change memory or other programs",
      r"\bVirtual(?:Alloc|Protect)\w*|\bWriteProcessMemory\b|\bCreateRemoteThread\b|\bOpenProcess\b"),
-    ("Runs text as code", "can build and run new code while it runs", r"\bloadstring\b|(?<![\w.:])load\s*\(|(?m:^load$)"),
+    ("Runs text as code", "can build and run new code while it runs", r"\bloadstring\b|(?<![\w.:])load\s*\(|(?m:^load$)|\bRunString(?:Ex)?\b|\bCompileString\b"),
 ))
 _ENDING = re.compile(
     r"(?<=[\w-])\.(?:exe|dll|bat|cmd|ps1|vbs|scr|msi|zip|rar|txt|cfg|json|ini|wav|mp3|png|jpg|svg|ttf|lua)\b", re.I)

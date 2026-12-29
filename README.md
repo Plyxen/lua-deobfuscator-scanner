@@ -58,6 +58,11 @@ No command overwrites a file.
 Findings that stand only in comments, or functions that are named but never used, are listed apart and do
 not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is decoded first.
 
+In Lua, the tool also works out text and names that a script puts together itself, without running it. So
+`_G["o".."s"]["exe".."cute"]` counts as `os.execute`, and a script that keeps a download in a variable and runs it later
+is found too. Scripts packed inside scripts are opened up to 6 layers deep. It knows the usual backdoors of Garry's Mod
+(`RunString`), FiveM (`PerformHttpRequest` with `load`) and Roblox (`HttpGet` with `loadstring`, login cookies).
+
 ## What it can open
 
 | Protector or file | Result |
@@ -68,7 +73,7 @@ not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is
 | Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
 | Luraph 14 (`LPH)` + base85) | The whole list of text constants when its size can be proven from the script, otherwise most of them |
 | Prometheus, and scripts protected in the same way | All text, also when it is encrypted. In shuffled code, a few texts of 1 to 3 letters can stay unsure. The "Medium" preset of version 0.3 is not opened, but marked as not checked |
-| Compiled Lua 5.1 to 5.4 and LuaJIT (`.luac`, `.ljbc`) | All text constants and names, also when a script carries it inside |
+| Compiled Lua 5.0 to 5.5, LuaJIT and Luau from Roblox (`.luac`, `.ljbc`) | All text constants and names, also when a script carries it inside |
 | Simple Lua scramblers | Text hidden with one key, a key or password that stands in the script, an own base64 alphabet, reversed text or lists of numbers |
 | Programs made with PyInstaller | The author's scripts and modules inside, each with a result of its own |
 | Compiled Python 2.7 and 3.0 to 3.14 (`.pyc`) | All text constants and names, also in code packed with zlib, lzma, bz2, base64 or `marshal`, layer by layer |
@@ -97,8 +102,10 @@ number of real files, so other versions of these protectors may not open.
   runs stays closed. If many texts look hidden, the file is marked as not checked.
 - Well-known libraries inside a Python program are only searched for upload addresses and logins. PyArmor and
   Nuitka are not opened.
-- Compiled Lua 5.1, LuaJIT 2.1 and PyInstaller programs were tried on real files. Lua 5.2, 5.3 and 5.4 were only
-  tried on generated ones.
+- Compiled Lua 5.1, LuaJIT 2.1 and PyInstaller programs were tried on real files. Lua 5.0, 5.2 to 5.5 and Luau were only
+  tried on generated ones, made after the official source code. The rules for Garry's Mod, FiveM and Roblox were
+  tried on short examples, not on real scripts for these games.
+- Only text made from fixed pieces is worked out. Text that depends on a loop, a web answer or the game is not.
 - The names of protectors go by the marks they usually leave. A mark can be removed, and only VMProtect, UPX, Luraph and
   MoonSec V3 were tried on real files.
 - MSI, NSIS, Java and shortcuts were tried on real, harmless files. Office macros were tried on generated samples and
