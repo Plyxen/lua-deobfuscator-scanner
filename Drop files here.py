@@ -11,5 +11,5 @@ if __name__ == "__main__":
     if sys.version_info < (3, 9):
         input("Python 3.9 or newer is needed. Get it from python.org, then try again. Press Enter to close: ")
         sys.exit(2)
-    from lua_decode_check.cli import dropped
+    from lua_deobfuscator_scanner.cli import dropped
     sys.exit(dropped(sys.argv[1:], os.path.join(here, "out")))

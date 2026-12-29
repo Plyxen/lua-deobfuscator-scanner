@@ -10,7 +10,7 @@ if __name__ == "__main__":
         input("Python 3.9 or newer is needed. Get it from python.org, then try again. Press Enter to close: ")
         sys.exit(2)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from lua_decode_check.cli import main
+    from lua_deobfuscator_scanner.cli import main
     try:
         code = main(["watch", *sys.argv[1:2]])
     except Exception as error:  # the window would close before anyone could read it

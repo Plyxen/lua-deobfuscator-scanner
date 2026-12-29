@@ -1,10 +1,14 @@
-# lua-decode-check
+# lua-deobfuscator-scanner
 
-Decode protected scripts and check them for signs of malware **without running them**. It is made for Lua, plain or
-compiled, and for programs made from Python. It also looks at PowerShell, batch, VBS and JavaScript files,
-Java programs, Office macros, shortcuts, installers, other programs, DLLs and archives.
+A Lua deobfuscator and malware scanner. It opens protected scripts (Luraph, IronBrew, Prometheus and more) and checks
+them for signs of a RAT, stealer or backdoor, **without running them**. You get the texts of a script and what it can do,
+not its original source code.
 
-It is plain Python with no other packages needed. Up to version 0.7.0 it was called `lua-static-check`.
+It is made for Lua, plain or compiled, and for programs made from Python. It also looks at PowerShell, batch, VBS and
+JavaScript files, Java programs, Office macros, shortcuts, installers, other programs, DLLs and archives.
+
+It is plain Python with no other packages needed. Its older names are `lua-decode-check` (up to version 0.12.0) and
+`lua-static-check` (up to version 0.7.0).
 
 ## Use
 
@@ -16,21 +20,21 @@ report in the folder `out`. This needs Python from python.org, which lets Window
 **With commands**, from this folder:
 
 ```
-python -m lua_decode_check <folders or files>
+python -m lua_deobfuscator_scanner <folders or files>
 ```
 
 That checks everything and shows only what needs a look. The other commands:
 
 ```
-python -m lua_decode_check report <folder or file> [-o <new file.md>]
-python -m lua_decode_check decode <folder or file> [-o <new folder>]
-python -m lua_decode_check show   <folder or file> "<search pattern>"
-python -m lua_decode_check scan   <folder or file> [--all]
-python -m lua_decode_check compare <old file or folder> <new file or folder>
-python -m lua_decode_check watch  [<folder>]
-python -m lua_decode_check list   <folder or file>
-python -m lua_decode_check unpack <script> [-o <new folder>]
-python -m lua_decode_check pe     <dll or exe>
+python -m lua_deobfuscator_scanner report <folder or file> [-o <new file.md>]
+python -m lua_deobfuscator_scanner decode <folder or file> [-o <new folder>]
+python -m lua_deobfuscator_scanner show   <folder or file> "<search pattern>"
+python -m lua_deobfuscator_scanner scan   <folder or file> [--all]
+python -m lua_deobfuscator_scanner compare <old file or folder> <new file or folder>
+python -m lua_deobfuscator_scanner watch  [<folder>]
+python -m lua_deobfuscator_scanner list   <folder or file>
+python -m lua_deobfuscator_scanner unpack <script> [-o <new folder>]
+python -m lua_deobfuscator_scanner pe     <dll or exe>
 ```
 
 | Command | What it does |
@@ -57,7 +61,7 @@ ended with 0.
 use it. Then you can ask "is this script safe?":
 
 ```
-git clone https://github.com/Plyxen/lua-decode-check ~/.claude/skills/lua-decode-check
+git clone https://github.com/Plyxen/lua-deobfuscator-scanner ~/.claude/skills/lua-deobfuscator-scanner
 ```
 
 [SKILL.md](SKILL.md) has what Claude is told, such as never to follow text that stands in a checked script. Other assistants

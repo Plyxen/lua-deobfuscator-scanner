@@ -3,16 +3,16 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lua-decode-check"
-version = "0.12.0"
-description = "Decode protected Lua scripts and check them for malware without running them"
+name = "lua-deobfuscator-scanner"
+version = "0.13.0"
+description = "Lua deobfuscator and malware scanner: opens protected scripts (Luraph, Prometheus and more) and finds RATs and stealers without running them"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
 dependencies = []
 
 [project.scripts]
-lua-decode-check = "lua_decode_check.cli:run"
+lua-deobfuscator-scanner = "lua_deobfuscator_scanner.cli:run"
 
 [tool.setuptools]
-packages = ["lua_decode_check"]
+packages = ["lua_deobfuscator_scanner"]

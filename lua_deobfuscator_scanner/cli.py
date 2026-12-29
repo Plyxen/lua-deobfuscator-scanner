@@ -429,7 +429,7 @@ def _now():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="lua-decode-check",
+        prog="lua-deobfuscator-scanner",
         description="Check untrusted scripts without running them. With only a file or folder it runs 'check'.",
         epilog="check, scan and compare end with code 0 if nothing bad was found, 1 if something must be read first, "
                "and 3 if something could not be checked. 2 means that the command did not work.")

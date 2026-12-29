@@ -1,6 +1,6 @@
 ---
-name: lua-decode-check
-description: Check untrusted scripts for malware without running them, and read protected ones. Use when someone asks whether a Lua script, cheat, game mod, addon, config, PowerShell, batch, VBS or JavaScript file, or a folder or archive with such files is safe, is a RAT, stealer or backdoor, or what it does, and when a script is obfuscated or packed (Luraph, IronBrew, Prometheus, javascript-obfuscator and others).
+name: lua-deobfuscator-scanner
+description: Deobfuscate protected Lua scripts and check untrusted scripts for malware without running them. Use when someone asks whether a Lua script, cheat, game mod, addon, config, PowerShell, batch, VBS or JavaScript file, or a folder or archive with such files is safe, is a RAT, stealer or backdoor, or what it does, and when a script is obfuscated or packed (Luraph, IronBrew, Prometheus, javascript-obfuscator and others).
 ---
 
 # Check scripts without running them
@@ -24,7 +24,7 @@ The tool is in the folder of this file. It needs Python 3.9 or newer and nothing
 Go to the folder of this file and give the full path of what should be checked:
 
 ```
-python -m lua_decode_check check --json "<full path of a file, folder or archive>"
+python -m lua_deobfuscator_scanner check --json "<full path of a file, folder or archive>"
 ```
 
 If `python` is not found, try `python3` or `py`. Without `--json` the same comes as text for people.
@@ -57,11 +57,11 @@ Kinds of files that the tool does not know are not in the JSON. `list` shows eve
 More commands:
 
 ```
-python -m lua_decode_check report "<path>"                    all details in plain words
-python -m lua_decode_check show   "<path>" "<search pattern>" the lines around a hit
-python -m lua_decode_check decode "<path>"                    the text of protected scripts
-python -m lua_decode_check compare "<old>" "<new>"            what an update can do that the old one could not
-python -m lua_decode_check list   "<path>"                    the real type of every file
+python -m lua_deobfuscator_scanner report "<path>"                    all details in plain words
+python -m lua_deobfuscator_scanner show   "<path>" "<search pattern>" the lines around a hit
+python -m lua_deobfuscator_scanner decode "<path>"                    the text of protected scripts
+python -m lua_deobfuscator_scanner compare "<old>" "<new>"            what an update can do that the old one could not
+python -m lua_deobfuscator_scanner list   "<path>"                    the real type of every file
 ```
 
 `Drop files here.py` and `Watch Downloads.py` are for people who do not use commands. You do not need them.

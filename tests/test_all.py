@@ -18,7 +18,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_decode_check import bytecode, calc, carriers, cli, files, fold, jsrun, luatext, pe, prometheus, psrun, python, report, scan, scramble, tricks, unpack, watch
+from lua_deobfuscator_scanner import bytecode, calc, carriers, cli, files, fold, jsrun, luatext, pe, prometheus, psrun, python, report, scan, scramble, tricks, unpack, watch
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -1437,10 +1437,10 @@ class CommandLine(unittest.TestCase):
         """SKILL.md must fit to the tool."""
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "SKILL.md"), encoding="utf-8") as handle:
             text = handle.read()
-        self.assertRegex(text, r"\A---\nname: lua-decode-check\ndescription: [^\n]{50,1024}\n---\n")
+        self.assertRegex(text, r"\A---\nname: lua-deobfuscator-scanner\ndescription: [^\n]{50,1024}\n---\n")
         for verdict in report.VERDICTS:
             self.assertIn(f"| {verdict} |", text)
-        for command in re.findall(r"lua_decode_check (\w+)", text):
+        for command in re.findall(r"lua_deobfuscator_scanner (\w+)", text):
             with self.assertRaises(SystemExit) as end, contextlib.redirect_stdout(io.StringIO()):
                 cli.main([command, "--help"])
             self.assertEqual(end.exception.code, 0)
