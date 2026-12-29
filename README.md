@@ -26,6 +26,7 @@ python -m lua_decode_check report <folder or file> [-o <new file.md>]
 python -m lua_decode_check decode <folder or file> [-o <new folder>]
 python -m lua_decode_check show   <folder or file> "<search pattern>"
 python -m lua_decode_check scan   <folder or file> [--all]
+python -m lua_decode_check compare <old file or folder> <new file or folder>
 python -m lua_decode_check list   <folder or file>
 python -m lua_decode_check unpack <script> [-o <new folder>]
 python -m lua_decode_check pe     <dll or exe>
@@ -38,6 +39,7 @@ python -m lua_decode_check pe     <dll or exe>
 | `decode` | Writes down the text of every protected or compiled script (all kinds listed below), per function |
 | `show` | Prints the lines around a search hit, so you can read them yourself |
 | `scan` | All findings as a technical list |
+| `compare` | Shows what a script can do after an update that it could not do before, such as new web addresses |
 | `list` | Shows each file's real type, such as a program renamed to `.lua` |
 | `unpack` | Opens one script and saves its data, text and hidden files |
 | `pe` | Lists what a DLL or program imports and what that lets it do |
@@ -64,6 +66,10 @@ is found too. Decoders that a script brings along, and loops that put text toget
 stands in the script. For this the tool has a small calculator that knows numbers, text and tables, and nothing that
 could reach a file, a program, the web or a game. Scripts packed inside scripts are opened up to 6 layers deep. It knows the usual backdoors of Garry's Mod
 (`RunString`), FiveM (`PerformHttpRequest` with `load`) and Roblox (`HttpGet` with `loadstring`, login cookies).
+
+In PowerShell, batch, VBScript and JavaScript files, commands that were taken apart are put together again:
+`&('i'+'ex')`, `p^ow%x%ershell`, `Chr(87) & "Script.Shell"`, lists of numbers, text that is reversed, replaced or packed,
+and files that Windows encoded (`.vbe`, `.jse`). A command that only shows up this way is a finding of its own.
 
 ## What it can open
 
@@ -114,6 +120,9 @@ number of real files, so other versions of these protectors may not open.
   MoonSec V3 were tried on real files.
 - MSI, NSIS, Java and shortcuts were tried on real, harmless files. Office macros were tried on generated samples and
   the example in Microsoft's description of the format.
+- The tricks of PowerShell, batch, VBScript and JavaScript were tried on made-up examples, and 1,806 harmless files gave no
+  new alarm. Loops and functions of these scripts are not worked out. Scripts from javascript-obfuscator are marked as not
+  fully checked.
 - Prometheus was tried on generated samples and on the one example in its own documentation.
 - Locked archives are reported as not checked, unless the same files also lie unpacked in the folder.
 - Scripts are never run and archives are read without unpacking them to disk. The only program it starts

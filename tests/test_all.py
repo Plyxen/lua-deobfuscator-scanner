@@ -14,7 +14,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_decode_check import bytecode, calc, carriers, cli, files, fold, luatext, pe, prometheus, python, report, scan, scramble, unpack
+from lua_decode_check import bytecode, calc, carriers, cli, files, fold, luatext, pe, prometheus, python, report, scan, scramble, tricks, unpack
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -384,6 +384,81 @@ class Calculating(unittest.TestCase):
                               ("local function g(x) return g(x) end f(g('a'))", True), ("local t = {} for i = 1, 1e5 do table.insert(t, 1, i) end", True)):
             self.assertEqual(fold.fold(source.encode())[1], whole, source[:60])
         self.assertLess(time.time() - started, 30)
+
+
+class Tricks(unittest.TestCase):
+    """How PowerShell, batch, VBScript and JavaScript files hide a command."""
+
+    SHELL = "WScript.Shell"
+    POWERSHELL = (
+        ("$a = 'WScr'; $b = 'ipt.Shell'; New-Object -ComObject ($a + $b)", SHELL), ("('{0}{2}{1}' -f 'WScr', '.Shell', 'ipt')", SHELL),
+        ("('WScrZZ.Shell' -replace 'ZZ', 'ipt')", SHELL), ("('WScrZZ.Shell').replace('ZZ', 'ipt')", SHELL), ("$n = 'Script'; f \"W$n.Shell\"", SHELL),
+        ("([char[]](99, 97, 108, 99) -join '')", "calc"), ("('99,97,108,99'.split(',') | % { [char][int]$_ }) -join ''", "calc"),
+        ("-join (99, 97, 108, 99 | ForEach-Object { [char]$_ })", "calc"), ("-join ((98, 96, 109, 98) | % { [char]($_ -bxor 1) })", "calc"),
+        ("$s = 'clac'; ($s[-1..-($s.Length)] -join '')", "calc"), ("[string]::Join('', ('ca', 'lc'))", "calc"),
+        ("([regex]::Matches('clac', '.', 'RightToLeft') | foreach { $_.value }) -join ''", "calc"), ("$x = 'c', 'l', 'a'; &($x[0] + $x[2] + 'lc')", "calc"),
+        ("& ($env:ComSpec[4, 24, 25] -join '') 'x'", "iex"), ("Sta`rt-Pro`cess x", "Start-Process"), ("$z = 'ca'; $z += 'lc'; & $z", "calc"),
+        ("$a = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('Y2FsYy5leGU=')); & $a", "calc.exe"))
+    BATCH = (
+        ("set a=power\nset b=shell\n%a%%b% -c x", "powershell -c x"), ("p^ow^ersh^ell -c x", "powershell -c x"), ("pow%no%ersh%such%ell -c x", "powershell -c x"),
+        ('set "a=pXXowersXXhell"\n%a:XX=% -c x', "powershell -c x"), ("set x=lehsrewop\n%x:~-1%%x:~7,1%%x:~6,1%", "pow"),
+        ("set a=power&&set b=shell\n!a!!b! -c x", "powershell -c x"), ("p^owershell -c \"&('ca'+'lc')\"", "& calc"))
+    VBS = (
+        ('x = Chr(87) & Chr(&H53) & Chr(100-1) & Chr(CLng("&H72")) & "ipt" & Mid("..Shell", 2)', SHELL), ('x = StrReverse("llehS.tpircSW")', SHELL),
+        ('x = Join(Array("WScri", "pt.S", "hell"), "")', SHELL), ('a = "WScript"\na = a & ".Shell"\nf(a)', SHELL), ('x = "WScr" & _\r\n "ipt.Shell"', SHELL),
+        ('p = Split("ell|WScript.Sh", "|")\nf(p(1) & p(0))', SHELL), ('Execute(Chr(67) & "all f(" & Chr(34) & "WScri" & "pt.Shell" & Chr(34) & ")")', SHELL),
+        ("#@~^CgAAAA==a{F@#@&X{ 5QEAAA==^#~@", "x=1\r\ny=2"))  # encoded by Windows itself
+    JAVASCRIPT = (
+        ('new X("WScr" + "ipt.Sh" + "ell")', SHELL), ('var s = ""; s += "WScript"; s += ".Shell"; f(s)', SHELL), ('f("llehS.tpircSW".split("").reverse().join(""))', SHELL),
+        ('f(unescape("%57Script.Shell"))', SHELL), ('f("WZZcript.ZZhell".replace(/ZZ/g, "S"))', SHELL), ('var _0x = ["chi", "ld_pro", "cess"]; f(_0x[0] + _0x[1] + _0x[2])', "child_process"),
+        ('f(String.fromCharCode(0x57, 83 ^ 0, 99) + "ript.Shell")', SHELL), ('window["ev" + "al"]("1")', "eval ("), ('f(atob("Y2FsYy5leGU=") + " x")', "calc.exe x"))
+
+    def test_known_answers(self):
+        for language, answers in (("ps", self.POWERSHELL), ("bat", self.BATCH), ("vb", self.VBS), ("js", self.JAVASCRIPT)):
+            for source, expected in answers:
+                self.assertIn(expected, "\n".join(tricks.undo(source, language)), source)
+
+    def test_nothing_to_undo(self):
+        for language, source in (("ps", "$a = Get-Item x\nif ($a) { f 'b' $a.Name }"), ("bat", "for %%i in (*.txt) do echo %%i %1 %~dp0 %date% %temp%\n"),
+                                 ("vb", 'Set a = f("b")\nMsgBox a'), ("js", 'var a = f("b"); a["c"] = [1, 2]; t = "x"; t = "y"; f(t)')):
+            self.assertEqual(tricks.undo(source, language), [], source)
+
+    def test_the_scanner_sees_it(self):
+        apart = (scan.HIGH, "takes its commands apart to hide them")
+        for name, source in (("a.bat", b"p^ow^ershell -c x"), ("a.vbs", b'f(StrReverse("llehS.tpircSW"))'), ("a.js", b'f("WScr" + "ipt.Shell")'),
+                             ("a.hta", b'<script language="VBScript">f("WScr" & "ipt.Shell")</script><script language="JScript">x</script>'),
+                             ("a.ps1", b"$x = 'power' + 'shell'"), ("a.bat", b"powershell -enc " + base64.b64encode("&('power' + 'shell') x".encode("utf-16-le")))):
+            self.assertIn((scan.HIGH, "starts programs"), scan.scan(source, name).hits, source)
+        self.assertIn(apart, scan.scan(b"p^ow^ershell -c x", "a.bat").hits)
+        self.assertNotIn(apart, scan.scan(b"powershell -c ('a' + 'b')", "a.bat").hits)
+
+    def test_scrambled_javascript_is_not_passed_over(self):
+        source = "".join(f"var _0x{i:04x}=_0xabcd({i});" for i in range(40)).encode()
+        self.assertTrue(scan.scan(source, "a.js").blind)
+
+    def test_packed_base64(self):
+        packer = zlib.compressobj(9, 8, -15)
+        data = base64.b64encode(packer.compress(b"Start-Process calc.exe") + packer.flush())
+        self.assertIn("calc.exe", scan.scan(b"f([Convert]::FromBase64String('" + data + b"'))", "a.ps1").text)
+
+    def test_it_always_ends(self):
+        started = time.time()
+        for language, source in (("ps", '"`' * 50000), ("ps", "<# " * 50000), ("ps", "$a='ab';" + "$a=$a+$a;" * 60), ("ps", "'" + "a" * 50000 + "' -replace '(a|a)*b','x'"),
+                                 ("ps", "$a=1..999999999;" * 50), ("ps", "(" * 50000), ("js", '"\\' * 50000), ("js", "(/[`" * 50000), ("vb", 'x="a"\n' + "x=x&x\n" * 200),
+                                 ("bat", "set a=%a%%a%xx\n" * 3000), ("vb", "#@~^AAAAAA==" * 50000), ("web", "<script " * 50000)):
+            tricks.undo(source, language)
+        self.assertLess(time.time() - started, 30)
+
+
+class Rules(unittest.TestCase):
+    def test_the_quick_search_misses_nothing(self):
+        examples = ("PowerShell -w Hidden", "\u212aeylog powerſhell", "del /q", "IEX x", "eval (x)", "ssfn1", "http.get(x)", "discordapp.com/api/v9/webhooks", "nothing")
+        for rules in (scan.RULES, scan.LUA_RULES, scan.OTHER_RULES, scan.PYTHON_RULES, scan.JAVA_RULES, scan.MACRO_RULES, scan.DOCUMENT_RULES):
+            for text in examples:
+                slow = {(level, name) for level, name, pattern in rules if pattern.search(text)}
+                self.assertEqual(set(scan._find(rules, text)), slow, text)
+        self.assertEqual(scan._must_have(scan._parser.parse(r"ab(?:cde|fgh)+x?")), {"cde", "fgh"})
+        self.assertIsNone(scan._must_have(scan._parser.parse(r"\w+|abc")))
 
 
 class Folding(unittest.TestCase):
@@ -1093,6 +1168,28 @@ class CommandLine(unittest.TestCase):
         code, out, _ = self.run_cli("list", self.folder)
         self.assertEqual(code, 0)
         self.assertRegex(out, r"WINDOWS PROGRAM\s+fake\.lua\s+<-- look at this")
+
+    def test_compare(self):
+        def folder(name, content):
+            os.mkdir(os.path.join(self.folder, name))
+            for file, data in content.items():
+                self.write(os.path.join(name, file), data)
+            return os.path.join(self.folder, name)
+
+        old = folder("v1", {"a.lua": b"print(1)", "same.lua": b"print(2)", "b.lua": b"print(3)", "gone.lua": b"print(4)"})
+        new = folder("v2", {"a.lua": b"print(1) os.execute('x') get('https://a.example/x')", "same.lua": b"print(2)", "c.lua": b"print(3)", "n.ps1": b"iex x"})
+        code, out, _ = self.run_cli("compare", old, new)
+        self.assertEqual(code, 1)
+        self.assertIn("CHANGED: a.lua\n    result: Nothing bad found -> READ IT FIRST\n    + starts programs: os.execute\n", out)
+        self.assertIn("+ web addresses: https://a.example/x", out)
+        self.assertEqual(out.count("os.execute"), 1)
+        self.assertIn("NEW FILE: n.ps1", out)
+        self.assertIn("GONE:\n    gone.lua", out)
+        self.assertIn("1 changed, 1 new, 1 gone, 2 the same", out)
+        code, out, _ = self.run_cli("compare", os.path.join(new, "a.lua"), os.path.join(old, "b.lua"))  # two files, other names
+        self.assertEqual(code, 0)
+        self.assertIn("- starts programs: os.execute", out)
+        self.assertEqual(self.run_cli("compare", old, os.path.join(self.folder, "missing"))[0], 2)
 
     def test_dropped_files(self):
         answers = iter(["r", ""])

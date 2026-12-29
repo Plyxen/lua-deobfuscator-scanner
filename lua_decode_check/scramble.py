@@ -63,12 +63,19 @@ def _values(raw):
 _XOR = [bytes(v ^ k for v in range(256)) for k in range(256)]
 _ADD = [bytes(v + k & 255 for v in range(256)) for k in range(256)]
 
+_MINUS = bytes(-v & 255 for v in range(256))
+
 
 def _repeat(data, key, how):
-    if how == "xor":
-        return bytes(v ^ key[i % len(key)] for i, v in enumerate(data))
-    sign = 1 if how == "add" else -1
-    return bytes(v + sign * key[i % len(key)] & 255 for i, v in enumerate(data))
+    size = len(data)
+    if how == "sub":  # the same as adding what is missing to 256
+        key = key.translate(_MINUS)
+    a, b = (int.from_bytes(v, "little") for v in (data, (key * (size // len(key) + 1))[:size]))
+    if how != "xor":
+        # add all letters at once: seven bits of each, then the eighth without what it would carry over
+        low = int.from_bytes(b"\x7f" * size, "little")
+        return ((a & low) + (b & low) ^ (a ^ b) & int.from_bytes(b"\x80" * size, "little")).to_bytes(size, "little")
+    return (a ^ b).to_bytes(size, "little")
 
 
 def _with_calls(code):

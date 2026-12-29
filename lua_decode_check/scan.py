@@ -5,7 +5,12 @@ import collections
 import os
 import re
 
-from . import carriers, files
+try:
+    from re import _parser
+except ImportError:  # before Python 3.11
+    import sre_parse as _parser
+
+from . import carriers, files, tricks
 from .fold import fold
 from .luatext import literals, split_comments, strings, unescape
 from .unpack import PARTS, unpack
@@ -188,7 +193,7 @@ def _decoded(source):
     for match in _BASE64.finditer(source):
         raw = match[0].rstrip(b"=")
         try:
-            yield _text_in(base64.b64decode(raw[:len(raw) // 4 * 4]))
+            yield tricks.readable(base64.b64decode(raw + b"=" * (-len(raw) % 4) if len(raw) % 4 != 1 else raw[:-1]))
         except (binascii.Error, ValueError):
             continue
     for match in _HEX.finditer(source):
@@ -200,6 +205,15 @@ def _decoded(source):
         # only the lines that changed, the others are searched anyway
         yield "\n".join(line.replace(b"\0", b"").decode("utf-8", "replace")
                         for line in _JOIN.sub(b"\0", source).split(b"\n") if b"\0" in line)
+
+
+def _undone(code, ending, layers):
+    """What shows once the tricks of a PowerShell, batch, VBScript or JavaScript file are undone."""
+    language = tricks.LANGUAGES[ending]
+    found = tricks.undo(code.decode("utf-8", "replace"), language)
+    for text in dict.fromkeys(layers[2:]):  # what was written as base64 and the like
+        found += tricks.undo(text, "ps" if language == "bat" else language)
+    return found + [text for piece in found for text in _decoded(piece.encode("utf-8", "replace")) if text]
 
 
 def _with_escapes(source):
@@ -215,9 +229,46 @@ def _layers(source):
             *filter(None, _decoded(source)), *filter(None, _decoded(plain))]
 
 
+def _must_have(tree):
+    """Texts of which one has to stand in every match of a pattern, in small letters, or None when that is not known."""
+    best, run = None, ""
+    for kind, value in [*tree, (None, None)]:
+        kind, here = str(kind), None
+        if kind == "LITERAL":
+            run += chr(value).lower()
+            continue
+        if kind == "BRANCH":
+            parts = [_must_have(part) for part in value[1]]
+            here = None if None in parts else {text for part in parts for text in part}
+        elif kind == "SUBPATTERN":
+            here = _must_have(value[-1])
+        elif kind in ("MAX_REPEAT", "MIN_REPEAT") and value[0]:
+            here = _must_have(value[2])
+        for texts in ({run} if len(run) > 1 else None, here):
+            if texts and (best is None or min(map(len, texts)) > min(map(len, best))):
+                best = texts
+        run = ""
+    return best
+
+
+_needed = {}
+
+
+def _can_match(pattern, small):
+    """False when a pattern cannot match, as nothing that it needs is there. Much faster than searching for it."""
+    if pattern not in _needed:
+        _needed[pattern] = _must_have(_parser.parse(pattern.pattern, pattern.flags & ~re.UNICODE))
+    texts = _needed[pattern]
+    return texts is None or any(text in small for text in texts)
+
+
 def _find(rules, text):
     found = {}
+    # these two are the only signs outside of ASCII that count as a letter in it, whatever their size
+    small = text.lower().replace("\u017f", "s").replace("\u212a", "k")
     for level, name, pattern in rules:
+        if not _can_match(pattern, small):
+            continue
         counter = collections.Counter(m[0] for m in pattern.finditer(text))
         if counter:
             found.setdefault((level, name), collections.Counter()).update(counter)
@@ -312,19 +363,25 @@ def scan(source, name=""):
     java = name.endswith(files.JAVA)
     document = bool(_DOCUMENT.search(name))
     other = snake or java or document or ending in OTHER_SCRIPTS
-    opened = unpack(source, name)
+    opened, undone = unpack(source, name), []
     if sort in (*files.COMPILED_LUA, "PYTHON BYTECODE"):
         code, comments, layers = b"", b"", []
     else:
         code, comments = (source, b"") if other else split_comments(source)
         if other:
             layers = _layers(code)
+            if ending in tricks.LANGUAGES:
+                undone = _undone(code, ending, layers)
+                layers += undone
+                why = tricks.left(layers[0], tricks.LANGUAGES[ending])
+                report.blind += [why] if why else []
         else:
             layers, inner, left = _lua(code, opened)
             report.blind += left
             for result in inner:
                 result.label += ", in a script inside this one"
             opened = opened + inner
+    undone = "\n".join(undone)
     own = len(layers)
     for result in opened:
         report.protectors.append(result)
@@ -349,6 +406,12 @@ def scan(source, name=""):
     if snake:
         rules += PYTHON_RULES
     report.hits = _find(rules, text)
+    if undone:
+        plain = "".join(code.decode("utf-8", "replace").lower().split())
+        hidden = collections.Counter({word: count for (level, _), words in _find(rules, undone).items() if level == HIGH
+                                      for word, count in words.items() if "".join(word.lower().split()) not in plain})
+        if hidden:
+            report.hits[HIGH, "takes its commands apart to hide them"] = hidden
     if java or ending in (".js", ".mjs"):
         # everyday names there: the storage of a web page, and Java's own way to spell a function
         for key in list(report.hits):

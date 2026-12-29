@@ -5,7 +5,7 @@ import os
 import re
 import sys
 
-from . import __version__, files, report, scan as scanner
+from . import __version__, compare, files, report, scan as scanner
 from .luatext import safe, unescape
 from .pe import PE, NotPE
 from .unpack import unpack
@@ -297,6 +297,32 @@ def dropped(paths, folder, ask=input):
     return code
 
 
+def cmd_compare(args):
+    changes, same, unread = compare.compare(args.old, args.new, args.jobs)
+    worse = False
+    for change in changes:
+        if change.sort == compare.REMOVED:
+            continue
+        verdict = change.after if change.before in (None, change.after) else f"{change.before} -> {change.after}"
+        print(f"\n{change.sort}: {safe(change.name)}\n    result: {verdict}")
+        for line in change.news:
+            print(f"    + {safe(line)}")
+        for line in change.gone:
+            print(f"    - {safe(line)}")
+        if not change.news and not change.gone:
+            print("    nothing that this tool looks for is different")
+        worse = worse or bool(change.news) and change.after in (report.READ, report.PROGRAM, report.UNREADABLE)
+    gone = [change.name for change in changes if change.sort == compare.REMOVED]
+    if gone:
+        print("\nGONE:" + "".join(f"\n    {safe(name)}" for name in gone))
+    for name, why in unread.items():
+        print(f"\nNOT COMPARED: {safe(name)}\n    {safe(why)}")
+    counts = collections.Counter(change.sort for change in changes)
+    print(f"\n{counts[compare.CHANGED]} changed, {counts[compare.ADDED]} new, {len(gone)} gone, {same} the same")
+    print("'+' is only in the new one, '-' only in the old one. The code can be different in other ways too.")
+    return 1 if worse else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lua-decode-check",
@@ -337,6 +363,12 @@ def main(argv=None):
     p.add_argument("-o", "--out", help="new Markdown file to save the report in")
     p.add_argument("--jobs", type=int, help="files to check at the same time")
     p.set_defaults(run=cmd_report)
+
+    p = commands.add_parser("compare", help="show what a script can do after an update that it could not do before")
+    p.add_argument("old", help="the old file or folder")
+    p.add_argument("new", help="the new file or folder")
+    p.add_argument("--jobs", type=int, help="files to check at the same time")
+    p.set_defaults(run=cmd_compare)
 
     p = commands.add_parser("unpack", help="open protected scripts and hidden files")
     p.add_argument("file")
