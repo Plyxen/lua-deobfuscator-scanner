@@ -7,6 +7,7 @@ import base64
 import binascii
 import collections
 import re
+import warnings
 import zlib
 
 MAX_WORK = 30_000_000    # letters put together in one file
@@ -190,7 +191,9 @@ def _pattern(text, flags=0):
     if len(text) > 200 or text.count("?") > 8 or re.search(r"[*+})][*+{]|\\[1-9]|\(\?[^:i]", text):
         raise Stop  # it could take very long
     try:
-        return re.compile(text, flags)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # about odd patterns; they are not ours
+            return re.compile(text, flags)
     except re.error:
         raise Stop from None
 

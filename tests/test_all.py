@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 import zipfile
 import zlib
 from unittest import mock
@@ -435,6 +436,12 @@ class Tricks(unittest.TestCase):
     def test_scrambled_javascript_is_not_passed_over(self):
         source = "".join(f"var _0x{i:04x}=_0xabcd({i});" for i in range(40)).encode()
         self.assertTrue(scan.scan(source, "a.js").blind)
+
+    def test_odd_patterns_print_nothing(self):
+        with warnings.catch_warnings(record=True) as shown:
+            warnings.simplefilter("always")
+            tricks.undo("'abc' -replace '[[a]', 'x'", "ps")
+        self.assertEqual(shown, [])
 
     def test_packed_base64(self):
         packer = zlib.compressobj(9, 8, -15)
