@@ -14,7 +14,7 @@ import zipfile
 import zlib
 from unittest import mock
 
-from lua_decode_check import bytecode, carriers, cli, files, fold, luatext, pe, prometheus, python, report, scan, scramble, unpack
+from lua_decode_check import bytecode, calc, carriers, cli, files, fold, luatext, pe, prometheus, python, report, scan, scramble, unpack
 from tests import samples
 
 TEXTS = ["string", "print", "table.insert", "https://example.com/a", "os.execute", "x"]
@@ -61,6 +61,22 @@ class Unpackers(unittest.TestCase):
             self.assertTrue(result.mostly)
             self.assertFalse(result.complete)
             self.assertIn("<PACKED DATA>", result.loader)
+
+    def test_whole_lists_of_luraph13(self):
+        texts = samples.SCRIPT + ["y", "ui", "[\x01\x02]"] + [f"menu entry number {i}" for i in range(30)]
+        source = samples.luraph13(script=texts, listed=78308)
+        result = self.one(source, "Luraph 13")
+        own, *script = result.functions
+        self.assertEqual(script, [texts[i:i + 8] for i in range(0, len(texts), 8)])
+        self.assertTrue(result.complete)
+        self.assertIn(f"All {len(texts)} texts", result.notes[0])
+        self.assertEqual(scan.scan(source).blind, [])
+        # long data could hide something, so this is not called complete
+        noise = random.Random(1)
+        hidden = bytes(noise.randrange(256) for _ in range(50))
+        self.assertFalse(self.one(samples.luraph13(script=[*texts, hidden], listed=78308), "Luraph 13").complete)
+        # without the right size there is no proof
+        self.assertFalse(self.one(source.replace(b"(78308)", b"(78309)"), "Luraph 13").complete)
 
     def test_luraph13_with_only_its_own_text(self):
         result = self.one(samples.luraph13(script=()), "Luraph 13")
@@ -273,6 +289,101 @@ class Scan(unittest.TestCase):
             pattern.findall(text)
         scan.URL.findall(text)
         self.assertLess(time.perf_counter() - started, 5)
+
+
+class Calculating(unittest.TestCase):
+    """Decoders that a script brings along, and loops that put text together."""
+
+    ADDRESS = "https://a.example/powershell"
+
+    @staticmethod
+    def text(change):
+        return '"' + "".join("\\%03d" % (change(i, ord(c)) & 255) for i, c in enumerate(Calculating.ADDRESS, 1)) + '"'
+
+    def found(self, source):
+        return fold.fold(source.encode())[0]
+
+    def test_decoders(self):
+        numbers = ",".join(str(ord(c) + 3) for c in self.ADDRESS)
+        for source in (
+                "local function d(s, k) local r = '' for i = 1, #s do r = r .. string.char(bit.bxor(s:byte(i), k)) end return r end "
+                f"f(d({self.text(lambda i, c: c ^ 77)}, 77))",
+                "local bx, ch, by = bit32.bxor, string.char, string.byte local d = function(s) local t = {} for i = 1, #s do "
+                f"t[#t + 1] = ch(bx(by(s, i), (i * 7 + 3) % 256)) end return table.concat(t) end load(d({self.text(lambda i, c: c ^ (i * 7 + 3))}))",
+                f"local t = {{{numbers}}} local s = '' for i = 1, #t do s = s .. string.char(t[i] - 3) end load(s)",
+                f"local t, s = {{{numbers}}}, '' for _, v in ipairs(t) do s = s .. string.char(v - 3) end load(s)",
+                f"local t, s, i = {{{numbers}}}, '', 0 while true do i = i + 1 if not t[i] then break end s = s .. string.char(t[i] - 3) end",
+                f"local t, s, i = {{{numbers}}}, '', 1 repeat s = s .. string.char(t[i] - 3) i = i + 1 until i > #t load(s)",
+                "local M = {k = 3} function M.d(x) return (x:gsub('.', function(c) return string.char(c:byte() - M.k) end)) end "
+                f"load(M.d({self.text(lambda i, c: c + 3)}))",
+                f"load((function(a) local o = '' for w in a:gmatch('%x%x') do o = o .. string.char(tonumber(w, 16)) end return o end)"
+                f"('{self.ADDRESS.encode().hex()}'))"):
+            self.assertIn(self.ADDRESS, self.found(source), source)
+
+    def test_the_usual_base64_decoder(self):
+        source = """local b='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/' function dec(data)
+            data = string.gsub(data, '[^'..b..'=]', '') return (data:gsub('.', function(x) if (x == '=') then return '' end
+            local r,f='',(b:find(x)-1) for i=6,1,-1 do r=r..(f%2^i-f%2^(i-1)>0 and '1' or '0') end return r; end)
+            :gsub('%d%d%d?%d?%d?%d?%d?%d?', function(x) if (#x ~= 8) then return '' end local c=0
+            for i=1,8 do c=c+(x:sub(i,i)=='1' and 2^(8-i) or 0) end return string.char(c) end)) end print(dec("cG93ZXJzaGVsbA=="))"""
+        self.assertIn("powershell", self.found(source))
+
+    def test_values(self):
+        for source, expected in (
+                ("local s = 5 local function r() s = (s * 1103515245 + 12345) % 2147483648 return s end f(r() .. 'zz')", "1222621274zz"),
+                ("local k = 1 local function g() k = 2 end g() f('a' .. k .. 'zz')", "a2zz"),
+                ("local k = 1 local function g() local k = 5 k = 6 end g() f('a' .. k .. 'zz')", "a1zz"),
+                ("local a, b = 1, 2 for i = 1, 3 do a, b = b, a end f('a' .. a .. b .. 'zz')", "a21zz"),
+                ("local function g(n) if n == 0 then return 'zz' end return n .. g(n - 1) end f(g(4))", "4321zz"),
+                ("f('a' .. (function(...) return select('#', ...) end)(1, 2, 3) .. 'zz')", "a3zz"),
+                ("local n = 0 local function g() n = n + 1 return n end f(g() .. g() .. 'zz') f({g()}, g() .. 'yy', x)", "12zz"),
+                ("local n = 0 local function g() n = n + 1 return n end f(g() .. g() .. 'zz') f({g()}, g() .. 'yy', x)", "4yy"),
+                ("local t = {'a', unpack({'b', 'c'})} f(#t .. table.concat(t) .. 'zz')", "3abczz"),
+                ("local t = {1, 2} for i = 1, 3 do table.insert(t, 2, i) end table.remove(t, 1) f(table.concat(t) .. 'zz')", "3212zz"),
+                ("f(table.concat({'power', 'shell', x}))", "powershell")):
+            self.assertIn(expected, self.found(source), source)
+
+    def test_reading_a_function_is_not_calling_it(self):
+        for source, expected in (
+                ("local b = {} local function add(c) b[#b + 1] = string.char(c) end add(112) add(113) add(114) f(table.concat(b))", "pqr"),
+                ("local b = {} local function add(c) table.insert(b, string.char(c)) end add(112) add(113) add(114) f(table.concat(b))", "pqr"),
+                ("local o = '' local function add(c) o = o .. c end add('pow') add('er') f(o)", "power"),
+                ("local u function init() u = 'http' .. '://a' end init(x) get(u .. '/x')", "http://a/x"),
+                ("local t = {} table.insert(t, 'power') table.insert(t, 'shell') f(table.concat(t))", "powershell"),
+                ("local t = {'a', 'b', 'cc'} local x = table.remove(t) f(x .. table.concat(t) .. x)", "ccabcc")):
+            self.assertIn(expected, self.found(source), source)
+
+    def test_values_that_a_script_can_never_have(self):
+        for source in ("local t = {65, 66} for i = 1, 2 do t[i] = 70 + i foo() end f(string.char(t[1], t[2]) .. 'zz')",
+                       "local t = {} t[x] = 5 f('a' .. #t .. 'zz')", "local t = {'a', x, 'b'} f(#t .. table.concat(t) .. 'zz')",
+                       "local function g(x) return x .. '1' end g = h f(g('a') .. 'zz')", "local function g(x) return y(x) end f(g('a') .. 'zz')",
+                       "local t = {} table.insert(t, 'a') table.insert(t, x) f(table.concat(t) .. 'zz')", "local t = {1, foo()} f(#t .. 'azz')", "local function g() return 1, 2 end local t = {g()} f(#t .. 'azz')",
+                       "local function g(a, b) return a .. (b or 'q') end local function h() return 'a', 'b' end f(g(h()) .. 'zz')"):
+            self.assertEqual([t for t in self.found(source) if t.endswith("zz") and t != "zz"], [], source)
+
+    def test_nothing_can_be_reached(self):
+        for name in ("os.execute", "io.open", "require", "load", "loadstring", "dofile", "ffi.C.system", "client.exec", "print"):
+            self.assertNotIn(name, calc._LIBRARY)
+        for source in ("for i = 1, 1 do os.execute('x') end", "local function g() return io.open('x') end f(g() .. 'zz')"):
+            self.assertEqual(self.found(source), [])
+        self.assertIn((scan.HIGH, "starts programs"), scan.scan(
+            b"local function d(s) return (s:gsub('.', function(c) return string.char(c:byte() - 1) end)) end _G[d('pt')][d('fyfdvuf')]('x')").hits)
+
+    def test_odd_code(self):
+        for source in ("local a, b = 1, 2 for i = 1, 2 do a, b = a end f(b)", "local t = {1} t[1e999] = 2 f(t[1e999])", "local M = {} function M.'x'(a) end",
+                       "f(({...})[1])", "local t = {} t[0/0] = 1", "for i = 1, 2 do", "f(function", "local a <const>, b <close> = 1"):
+            self.assertTrue(fold.fold(source.encode())[1], source)
+        with mock.patch.object(fold._Script, "keyword", side_effect=KeyError):
+            self.assertTrue(scan.scan(b"local a = 1").blind)
+
+    def test_it_always_ends(self):
+        started = time.time()
+        for source, whole in (("while true do end " * 50, True), ("local s = '' while true do s = s .. 'a' end", False),
+                              ("local s = 'a' for i = 1, 60 do s = s .. s end", False), ("function f(a) " * 20000, True),
+                              ("local function g(n) if n == 0 then return 'a' end return g(n - 1) .. g(n - 1) end f(g(50))", False),
+                              ("local function g(x) return g(x) end f(g('a'))", True), ("local t = {} for i = 1, 1e5 do table.insert(t, 1, i) end", True)):
+            self.assertEqual(fold.fold(source.encode())[1], whole, source[:60])
+        self.assertLess(time.time() - started, 30)
 
 
 class Folding(unittest.TestCase):

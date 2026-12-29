@@ -14,7 +14,7 @@ import sys
 import zlib
 
 from . import bytecode, files, prometheus, python, scramble
-from .luraph import readable, texts13, texts14
+from .luraph import letters, readable, texts13, texts14
 from .luatext import literals, plain_numbers, printable, strings
 
 MAX_OUTPUT = 50_000_000
@@ -223,6 +223,18 @@ def _whole_luraph14(version, data, whole, loader):
     return Result("Luraph 14", "base85 container" + version, data, texts, notes, loader, complete=not long, mostly=True)
 
 
+def _whole_luraph13(version, data, own, main, loader):
+    result = _luraph_result("Luraph 13", "hex container" + version, data, own, main, "", loader)
+    texts = [t for f in main for t in f]
+    result.notes = [f"All {len(texts)} texts of the script were read: every list has as many items as it says, "
+                    "and the key runs through all of them without a gap."]
+    odd = [t for t in texts if len(t) >= 12 and letters(t) < 0.6 * len(t)]
+    if odd:
+        result.notes.append(f"{len(odd)} of them are data and not text.")
+    result.complete = not odd
+    return result
+
+
 def _luraph_result(protector, label, data, own, main, note, loader):
     """``own`` and ``main`` are lists of functions, each a list of raw texts."""
     parts = [("the protector itself", [t for f in own for t in f])] if own else []
@@ -242,9 +254,10 @@ def luraph(source):
         text = source[:start] + b'"<PACKED DATA>"' + source[end:]
         loader = plain_numbers(text.decode("latin-1"))
         body = value[4:]
+        # one of the numbers that it subtracts hides how long its lists are
+        offsets = sorted({int(n) for n in re.findall(r"-\s*\(?\s*(\d{3,7})\b", loader)})
         if value[3:4] == b")":
             data = base85(body)
-            offsets = {int(n) for n in re.findall(r"-\s*\(?\s*(\d{3,7})\b", loader)}
             main, whole = texts14(data, offsets)
             if whole:
                 results.append(_whole_luraph14(version, data, whole, loader))
@@ -261,11 +274,14 @@ def luraph(source):
             results.append(Result("Luraph", "unknown layout" + version, value, loader=loader,
                                   notes=["This version of Luraph cannot be opened here: treat it as NOT checked."]))
             continue
-        own, main = [], None
+        own, main, whole = [], None, False
         for step in luraph_steps(loader):
-            own, main = texts13(data, step)
+            own, main, whole = texts13(data, step, offsets)
             if own:
                 break
+        if whole:
+            results.append(_whole_luraph13(version, data, own, main, loader))
+            continue
         note = _ABOUT if main else "Only the protector's own text was opened: treat the script as NOT checked."
         results.append(_luraph_result("Luraph 13", "hex container" + version, data, own, main, note, loader))
     return results

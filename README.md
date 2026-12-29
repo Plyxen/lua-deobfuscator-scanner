@@ -60,7 +60,9 @@ not count. Text written as escapes, base64, hexadecimal, numbers or in pieces is
 
 In Lua, the tool also works out text and names that a script puts together itself, without running it. So
 `_G["o".."s"]["exe".."cute"]` counts as `os.execute`, and a script that keeps a download in a variable and runs it later
-is found too. Scripts packed inside scripts are opened up to 6 layers deep. It knows the usual backdoors of Garry's Mod
+is found too. Decoders that a script brings along, and loops that put text together, are worked out when all they need
+stands in the script. For this the tool has a small calculator that knows numbers, text and tables, and nothing that
+could reach a file, a program, the web or a game. Scripts packed inside scripts are opened up to 6 layers deep. It knows the usual backdoors of Garry's Mod
 (`RunString`), FiveM (`PerformHttpRequest` with `load`) and Roblox (`HttpGet` with `loadstring`, login cookies).
 
 ## What it can open
@@ -70,7 +72,7 @@ is found too. Scripts packed inside scripts are opened up to 6 layers deep. It k
 | MoonSec V3 | All text constants |
 | PSU | All text constants |
 | IronBrew2 (`LOL!`) | All text constants in the usual layout, otherwise what can be found |
-| Luraph 13 (`LPH` + hex) | Nearly all text constants. The keys are worked out from the file itself |
+| Luraph 13 (`LPH` + hex) | All text constants when the script's own counts prove that none is missing, otherwise nearly all. The keys are worked out from the file itself |
 | Luraph 14 (`LPH)` + base85) | The whole list of text constants when its size can be proven from the script, otherwise most of them |
 | Prometheus, and scripts protected in the same way | All text, also when it is encrypted. In shuffled code, a few texts of 1 to 3 letters can stay unsure. The "Medium" preset of version 0.3 is not opened, but marked as not checked |
 | Compiled Lua 5.0 to 5.5, LuaJIT and Luau from Roblox (`.luac`, `.ljbc`) | All text constants and names, also when a script carries it inside |
@@ -89,7 +91,7 @@ is found too. Scripts packed inside scripts are opened up to 6 layers deep. It k
 VMProtect, Themida, Enigma, UPX and some others, and protections for .NET, because these hide what the code does.
 
 It does **not** give you the original source code back. For Luraph the text is found by searching,
-so a few texts can be missing or wrong. The formats were worked out from a small
+so a few texts can be missing or wrong, unless the report says that all were read. The formats were worked out from a small
 number of real files, so other versions of these protectors may not open.
 
 ## Read this before you trust a result
@@ -105,7 +107,9 @@ number of real files, so other versions of these protectors may not open.
 - Compiled Lua 5.1, LuaJIT 2.1 and PyInstaller programs were tried on real files. Lua 5.0, 5.2 to 5.5 and Luau were only
   tried on generated ones, made after the official source code. The rules for Garry's Mod, FiveM and Roblox were
   tried on short examples, not on real scripts for these games.
-- Only text made from fixed pieces is worked out. Text that depends on a loop, a web answer or the game is not.
+- Only text made from fixed values is worked out. Text that depends on a web answer, a saved file or the game is not.
+  After an `if`, the tool goes on with one of the possible values. Very long calculations are stopped, and the file is
+  marked when text was involved.
 - The names of protectors go by the marks they usually leave. A mark can be removed, and only VMProtect, UPX, Luraph and
   MoonSec V3 were tried on real files.
 - MSI, NSIS, Java and shortcuts were tried on real, harmless files. Office macros were tried on generated samples and

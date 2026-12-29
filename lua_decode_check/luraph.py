@@ -6,6 +6,7 @@ through the whole file; only its multiplier changes, once per function. All of t
 from the data alone.
 """
 import collections
+import unicodedata
 
 _TEXT = bytes([9, 10, 13, *range(32, 127)])
 _ODD = _TEXT + bytes(range(9)) + b"\x0b\x0c"  # colour codes and the like
@@ -28,7 +29,13 @@ def readable(data):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return all(c.isprintable() or c in "\t\r\n\a\b\f\v" for c in text)
+    # Cf: signs that cannot be seen, such as the direction of writing
+    return all(c.isprintable() or c in "\t\r\n\a\b\f\v" or unicodedata.category(c) == "Cf" for c in text)
+
+
+def letters(data):
+    """How many bytes of it are text. In a search pattern like ``[\\x80-\\xbf]`` that is not all of them."""
+    return len(data) if readable(data) else len(data) - len(data.translate(None, _TEXT))
 
 
 class _Key:
@@ -52,6 +59,8 @@ class _Key:
         """Undo it when the start value is the first byte."""
         return self.lay(data[1:], self.at[data[0]] + 1) if data else b""
 
+
+MAX_WORK = 20_000_000    # places looked at when searching for lists
 
 _all_keys = {}
 
@@ -309,22 +318,23 @@ def _by_function(found, gap=48):
     return groups
 
 
-def texts13(data, add):
-    """Return (texts of the protector's own program, texts of the script), both per function.
+def texts13(data, add, offsets=()):
+    """Return (texts of the protector's own program, texts of the script, whole), the first two per function.
 
-    The second is None if it was not found.
+    The second is None if it was not found. ``offsets`` are the numbers that the script subtracts somewhere; with
+    the right one the size of every list is known. ``whole`` is True when that proves that no text is missing.
     """
     marker, lengths = _marker(data, add)
     readers = [_Reader13(data, add, marker, junk) for junk in lengths]
     if len(readers) > 1:
         # the right number gives the most text at the start of the file
         readers.sort(key=lambda r: -sum(len(h.text) for h in r.read(1, [data[0]], 15000, patience=8)[0]))
-    best = [], None
+    best = [], None, False
     for reader in readers:
-        own, main = _programs(reader)
-        if main:
-            return own, main
-        best = max(best, (own, None), key=lambda found: len(found[0]))
+        found = _programs(reader, offsets)
+        if found[1]:
+            return found
+        best = max(best, found, key=lambda f: len(f[0]))
     return best
 
 
@@ -332,12 +342,99 @@ def _groups13(hits):
     return _by_function((h.pos, h.pos + 5 + h.size, h.mul, h.text) for h in hits)
 
 
-def _programs(reader):
+def _lists13(reader, hits, offsets):
+    """All lists of constants in the file: [(places of its texts, multiplier, end)].
+
+    A list is: number of items plus a fixed number, multiplier, one more byte, items. An item is a kind and its value.
+    """
+    data, votes = reader.data, collections.defaultdict(collections.Counter)
+    for a, b in zip(hits, hits[1:]):
+        end = a.pos + 5 + a.size
+        if a.mul == b.mul and b.pos - end in (1, 2, 5, 9):  # one item stands between these two texts
+            votes[data[end]][b.pos - end] += 1
+    sizes = {kind: tally.most_common(1)[0][0] for kind, tally in votes.items() if kind != reader.marker}
+    best, work = [], 0
+    for offset in offsets:
+        lists, pos, last = [], 1, len(data) - 6
+        work += len(data)
+        if work > MAX_WORK:
+            return best
+        while pos < last:
+            count = int.from_bytes(data[pos:pos + 4], "little") - offset
+            if not 0 < count < len(data) // 2 or data[pos + 4] & 3 != 1:
+                pos += 1
+                continue
+            at, places = pos + 6, []
+            if work > MAX_WORK:
+                return best
+            for _ in range(count):
+                if at < len(data) and data[at] == reader.marker and reader.size(at):
+                    places.append(at)
+                    at += 5 + reader.size(at)
+                elif at < len(data) and data[at] in sizes:
+                    at += sizes[data[at]]
+                else:
+                    at = len(data) + 1
+                work += 1
+                if at > len(data):
+                    break
+            if at <= len(data) and places:
+                lists.append((places, data[pos + 4], at))
+            pos += 1
+        if len(lists) > len(best):
+            best = lists
+    return best
+
+
+def _whole13(reader, hits, offsets):
+    """The texts of the script per function when it is certain that they are all of them, otherwise None.
+
+    Two things have to agree: every list has as many items as it says, and the first key runs on from list to list
+    without a jump, from the first text to the last. A text that was left out would have moved the key.
+    """
+    first = hits[0]
+    lists = [found for found in _lists13(reader, hits, offsets) if first.pos <= found[0][-1]]
+    if not lists or first.pos not in lists[0][0]:
+        return None
+
+    def read(places, mul, state):
+        texts = []
+        for pos in places:
+            size = reader.size(pos)
+            texts.append(reader.text(pos, size, mul, state))
+            state = reader.after(size, mul, state)
+        return texts, state
+
+    skipped = sum(reader.size(pos) for pos in lists[0][0] if pos < first.pos)
+    # a few bytes can look like a short list by accident, so go both ways until a long list shows which was right
+    ways = [(reader.after(-skipped, lists[0][1], first.start), 0, ())]
+    proven = 0
+    for places, mul, after in lists:
+        size = sum(reader.size(pos) - reader.junk - 1 for pos in places)
+        found = []
+        for state, end, taken in ways:
+            if places[0] < end:
+                continue  # it lies inside the one before
+            texts, following = read(places, mul, state)
+            if size < 12 or sum(map(letters, texts)) >= 0.8 * size:
+                found.append((following, after, (*taken, texts)))
+        if size >= 12 and found:
+            ways, proven = found, places[0]
+        else:
+            # keep one way for each value of the key, the one that leaves out the least
+            ways = list({way[:2]: way for way in sorted(ways + found, key=lambda way: len(way[2]))}.values())[-64:]
+    groups = list(max(ways, key=lambda way: len(way[2]))[2])
+    known, sure = {t for texts in groups for t in texts}, [hit for hit in hits if len(hit.text) >= 10 and hit.score >= 17]
+    whole = proven and sure and all(hit.text in known for hit in sure) and proven >= sure[-1].pos - 5000
+    return groups if whole else None
+
+
+def _programs(reader, offsets=()):
     data = reader.data
     own, _ = reader.read(1, [data[0]], patience=30)
     sure = [i for i, hit in enumerate(own) if hit.score >= 17 and len(hit.text) >= 6 and _wordy(hit.text)]
     if not sure:
-        return [], None
+        return [], None, False
     own = own[:sure[-1] + 1]
     last = own[-1]
     start = pos = last.pos + 5 + last.size
@@ -353,9 +450,10 @@ def _programs(reader):
                 own += between
                 reader.second = second[0]
                 hits, _ = reader.read(pos, [second[1]])
-                return _groups13(own), _groups13(hits)
+                whole = _whole13(reader, hits, offsets)
+                return _groups13(own), whole or _groups13(hits), bool(whole)
         pos += 1
-    return _groups13(own), None
+    return _groups13(own), None, False
 
 
 # --- Luraph 14 --------------------------------------------------------------

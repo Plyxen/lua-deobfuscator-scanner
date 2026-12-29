@@ -2,18 +2,20 @@
 
 ``_G["o" .. "s"]["exe" .. "cute"]`` becomes ``os.execute``, and ``("sptth"):reverse()`` becomes ``https``.
 Nothing is run. Only a short list of text and number functions is imitated here, on fixed values, within limits.
+Small functions and loops of the script that need nothing else are worked out by ``calc.py``.
 A value that depends on anything else is left alone.
 """
 import re
 
-from .luatext import unescape
+from . import calc
+from .pure import (FUNCTIONS, MAX_ITEMS, MAX_TEXT, METHODS, SIGNS, Name, Stop, Table, as_text, calculate, length, number_of,
+                   text_of, whole)
 
-MAX_TEXT = 200_000       # longest text that is put together
 MAX_WORK = 60_000_000    # bytes put together in one script
 MAX_STEPS = 2_000_000
 MAX_DEPTH = 40
+MAX_SCOPES = 250         # functions, loops and conditions inside each other; Lua allows about 200
 MAX_FOUND = 20_000
-MAX_ITEMS = 20_000       # of one table
 
 _TOKEN = re.compile(
     rb"\s+|(?P<s>\"(?:\\z\s*|\\\r\n|\\.|[^\"\\\r\n])*\"|'(?:\\z\s*|\\\r\n|\\.|[^'\\\r\n])*')|(?P<l>\[=*\[)|"
@@ -21,30 +23,9 @@ _TOKEN = re.compile(
     rb"(?P<o>\.\.\.|\.\.|::|<<|>>|//|[=~<>]=|[^\s\w\"'])", re.S)
 _WORDS = frozenset("and break do else elseif end false for function goto if in local nil not or repeat return then true "
                    "until while".split())
-_CLASSES = {"a": "A-Za-z", "d": "0-9", "l": "a-z", "u": "A-Z", "w": "A-Za-z0-9", "x": "0-9A-Fa-f",
-            "s": r" \t-\r", "p": "!-/:-@\\[-`{-~", "c": r"\x00-\x1f\x7f"}
-_NOT = {name.upper(): name for name in _CLASSES}
 _LOADERS = ("load", "loadstring", "RunString", "RunStringEx", "CompileString")
 #: Names for the table of all global names. What is looked up in them is a global name itself.
 _ALL = ("_G", "_ENV", "getfenv", "getgenv", "getrenv", "shared")
-
-
-class _Stop(Exception):
-    """This cannot be worked out."""
-
-
-class _Name:
-    """Something known only by name, such as ``os.execute``. ``odd`` when the script does not write it like that."""
-
-    def __init__(self, path, odd=False, result=False):
-        self.path, self.odd, self.result = path, odd, result  # result: what calling it gives
-
-
-class _Hidden:
-    """A function given to ``gsub`` that turns numbers into letters."""
-
-    def __init__(self, base):
-        self.base = base
 
 
 def _tokens(code):
@@ -81,10 +62,15 @@ def _tokens(code):
 
 
 def _pairs(kinds, values):
-    """Where each bracket ends."""
-    ends, stack = {}, []
+    """Where each bracket ends, and each function, loop and condition."""
+    ends, stack, blocks = {}, [], []
     closing = {")": "(", "]": "[", "}": "{"}
     for i, value in enumerate(values):
+        if kinds[i] == "k":
+            if value in ("function", "if", "do", "repeat"):
+                blocks.append(i)
+            elif value in ("end", "until") and blocks:
+                ends[blocks.pop()] = i
         if kinds[i] != "o":
             continue
         if value in "([{":
@@ -97,271 +83,21 @@ def _pairs(kinds, values):
     return ends
 
 
-def _text(raw):
-    if raw[:1] == b"[":
-        size = raw.index(b"[", 1) + 1
-        return raw[size:-size]
-    return unescape(raw[1:-1])
+class _Body:
+    """A function whose code is being read. Reading it is not the same as calling it."""
 
+    def __init__(self, end, scopes):
+        self.end, self.outer, self.before = end, {id(scope) for scope in scopes}, {}
 
-def _number(raw):
-    raw = raw.replace(b"_", b"")
-    if raw[:2] in (b"0x", b"0X"):
-        return int(raw, 16)
-    if raw[:2] in (b"0b", b"0B"):
-        return int(raw, 2)
-    return int(raw) if raw.isdigit() and len(raw) < 40 else float(raw)
+    def changes(self, scope, name):
+        if id(scope) in self.outer and scope.get(name) is not None:
+            self.before.setdefault((id(scope), name), (scope, name, scope[name]))
 
-
-def _whole(value):
-    if isinstance(value, bytes):
-        try:
-            value = float(value)
-        except ValueError:
-            raise _Stop from None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) > 1 << 63 or value != int(value):
-        raise _Stop
-    return int(value)
-
-
-def _as_text(value):
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise _Stop
-    if isinstance(value, int) or value == value and abs(value) < 1e15 and value == int(value):
-        return b"%d" % value
-    return ("%.14g" % value).encode()
-
-
-def _pattern(pattern):
-    """A Lua pattern as (regular expression, number of open-ended parts). Only the usual parts are known."""
-    text, out, i, open_ended = pattern.decode("latin-1"), "", 0, 0
-    if text.startswith("^"):
-        raise _Stop
-
-    def one(i, inside=False):
-        c = text[i]
-        if c == "%":
-            if i + 1 >= len(text):
-                raise _Stop
-            c = text[i + 1]
-            if c in _CLASSES:
-                return _CLASSES[c] if inside else f"[{_CLASSES[c]}]", i + 2
-            if c in _NOT and not inside:
-                return f"[^{_CLASSES[_NOT[c]]}]", i + 2
-            if c.isalnum():
-                raise _Stop
-            return re.escape(c), i + 2
-        return ("." if c == "." and not inside else re.escape(c)), i + 1
-
-    while i < len(text):
-        c = text[i]
-        if c in "()":
-            out += c
-            i += 1
-            continue
-        if c == "$" and i == len(text) - 1:
-            out += r"\Z"
-            break
-        if c == "[":
-            i += 1
-            piece = "["
-            if text[i:i + 1] == "^":
-                piece += "^"
-                i += 1
-            first = True
-            while i < len(text) and (first or text[i] != "]"):
-                if text[i] == "-" and not first and text[i + 1:i + 2] not in ("", "]"):
-                    piece += "-"
-                    i += 1
-                else:
-                    more, i = one(i, True)
-                    piece += more
-                first = False
-            if i >= len(text):
-                raise _Stop
-            piece, i = piece + "]", i + 1
-        else:
-            piece, i = one(i)
-        if text[i:i + 1] and text[i] in "*+-?":
-            piece += "*?" if text[i] == "-" else text[i]
-            open_ended += text[i] != "?"
-            i += 1
-        out += piece
-    try:
-        return re.compile(out.encode("latin-1"), re.S), open_ended
-    except (re.error, OverflowError):
-        raise _Stop from None
-
-
-def _gsub(text, pattern, new, most=None):
-    pattern, open_ended = _pattern(_as_text(pattern))
-    if len(text) > (MAX_TEXT, 4000, 300)[min(open_ended, 2)] or open_ended > 2:
-        raise _Stop  # it could take very long
-    most = 0 if most is None else _whole(most)
-    if most < 0:
-        raise _Stop
-    if isinstance(new, _Hidden):
-        def change(match):
-            try:
-                return bytes([int(match[match.lastindex or 0], new.base)])
-            except ValueError:
-                raise _Stop from None
-    elif isinstance(new, dict):
-        def change(match):
-            value = new.get(match[1 if match.lastindex else 0])
-            return match[0] if value is None else _as_text(value)
-    else:
-        new = _as_text(new)
-
-        def change(match):
-            def part(p):
-                if p[1] == b"%":
-                    return b"%"
-                number = int(p[1])
-                if number == 1 and not match.lastindex:
-                    number = 0
-                if number > (match.lastindex or 0):
-                    raise _Stop
-                return match[number] or b""
-            return re.sub(rb"%([%\d])", part, new)
-        if len(text) * (len(new) + 1) > 20 * MAX_TEXT:
-            raise _Stop
-    return pattern.sub(change, text, count=most)
-
-
-def _sub(text, first=1, last=-1):
-    first, last, size = _whole(first), _whole(last), len(text)
-    first = max(1, first + size + 1 if first < 0 else first)
-    last = min(size, last + size + 1 if last < 0 else last)
-    return text[first - 1:max(last, first - 1)]
-
-
-def _rep(text, count, between=b""):
-    count, between = max(0, _whole(count)), _as_text(between)
-    if count * (len(text) + len(between)) > MAX_TEXT:
-        raise _Stop
-    return between.join([text] * count)
-
-
-def _format(text, *values):
-    values = list(values)
-
-    def part(match):
-        if match[2] == b"%":
-            return b"%"
-        if not values:
-            raise _Stop
-        value, sort = values.pop(0), match[2].decode()
-        width = re.findall(rb"\d+", match[1])
-        if any(int(w) > 99 for w in width):
-            raise _Stop
-        if sort == "s":
-            return (b"%" + match[1] + b"s") % _as_text(value)
-        if sort == "q":
-            return b'"' + _as_text(value) + b'"'
-        number = _whole(value)
-        if sort == "c":
-            return bytes([number & 255])
-        return ("%" + match[1].decode() + ("d" if sort in "diu" else sort)).encode() % number
-    return re.sub(rb"%([-+ #0]*\d*(?:\.\d*)?)([%A-Za-z])", part, text)
-
-
-def _char(*values):
-    values = [_whole(v) for v in values]
-    if any(not 0 <= v < 256 for v in values):
-        raise _Stop
-    return bytes(values)
-
-
-def _utf8(*values):
-    try:
-        return "".join(chr(_whole(v)) for v in values).encode("utf-8", "surrogatepass")
-    except (ValueError, OverflowError):
-        raise _Stop from None
-
-
-def _join(table, between=b"", first=1, last=None):
-    if not isinstance(table, dict):
-        raise _Stop
-    last = _length(table) if last is None else _whole(last)
-    first = _whole(first)
-    if last - first > MAX_ITEMS or first > last:
-        raise _Stop
-    return _as_text(between).join(_as_text(table.get(i)) for i in range(first, last + 1))
-
-
-def _length(value):
-    if isinstance(value, bytes):
-        return len(value)
-    if not isinstance(value, dict):
-        raise _Stop
-    count = 0
-    while count + 1 in value:
-        count += 1
-    return count
-
-
-def _byte(text, first=1, last=None):
-    part = _sub(text, first, first if last is None else last)
-    if len(part) != 1:
-        raise _Stop
-    return part[0]
-
-
-def _tonumber(value, base=10):
-    base = _whole(base)
-    try:
-        return int(_as_text(value), base) if base != 10 else _number(_as_text(value).strip())
-    except ValueError:
-        raise _Stop from None
-
-
-def _of_text(function):
-    return lambda text, *more: function(_as_text(text), *more)
-
-
-_METHODS = {"reverse": lambda t: t[::-1], "upper": bytes.upper, "lower": bytes.lower, "sub": _sub, "rep": _rep,
-            "gsub": _gsub, "format": _format, "len": len, "byte": _byte}
-_METHODS = {name: _of_text(function) for name, function in _METHODS.items()}
-_FUNCTIONS = {"string." + name: function for name, function in _METHODS.items()}
-_FUNCTIONS.update({"string.char": _char, "utf8.char": _utf8, "table.concat": _join, "tostring": _as_text, "tonumber": _tonumber,
-                   "math.floor": lambda v: _whole(v // 1) if isinstance(v, (int, float)) else _whole(v)})
-for _library in ("bit", "bit32"):
-    _FUNCTIONS[_library + ".bxor"] = lambda a, b: (_whole(a) ^ _whole(b)) & 0xffffffff
-    _FUNCTIONS[_library + ".band"] = lambda a, b: _whole(a) & _whole(b) & 0xffffffff
-    _FUNCTIONS[_library + ".bor"] = lambda a, b: (_whole(a) | _whole(b)) & 0xffffffff
-
-# how strongly each sign binds; ".." is joined in one go
-_SIGNS = {"|": 1, "~": 2, "&": 3, "<<": 4, ">>": 4, "..": 5, "+": 6, "-": 6, "*": 7, "/": 7, "//": 7, "%": 7, "^": 9}
-
-
-def _calculate(sign, a, b):
-    if sign in "|~&<<>>":
-        a, b = _whole(a), _whole(b)
-        if sign in ("<<", ">>"):
-            if not 0 <= b < 64:
-                raise _Stop
-            return (a << b) & 0xffffffffffffffff if sign == "<<" else a >> b
-        return a | b if sign == "|" else a ^ b if sign == "~" else a & b
-    if isinstance(a, bytes) or isinstance(b, bytes):
-        a, b = _whole(a), _whole(b)
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b)):
-        raise _Stop
-    try:
-        if sign == "^":
-            if abs(a) > 1e6 or abs(b) > 64:
-                raise _Stop
-            value = float(a) ** b
-        else:
-            value = {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b,
-                     "//": lambda: a // b, "%": lambda: a % b}[sign]()
-    except (ZeroDivisionError, OverflowError):
-        raise _Stop from None
-    if isinstance(value, complex) or isinstance(value, int) and abs(value) > 1 << 64:
-        raise _Stop
-    return value
+    def leave(self):
+        """What it would have set to something unknown, or counted, is as it was."""
+        for scope, name, value in self.before.values():
+            if scope[name] is None or isinstance(scope[name], (int, float)):
+                scope[name] = value
 
 
 class _Script:
@@ -375,6 +111,11 @@ class _Script:
         self.around = []  # the brackets and blocks that are open here
         self.found = {}
         self.did = self.work = self.steps = 0  # did: number of things worked out so far
+        self.budget = calc.Budget()
+        self.called = {}  # what the functions of the script gave, by place: each call counts only once
+        self.made = set()  # names that functions and loops of the script gave a value
+        self.bodies = []  # the functions around the place that is being read
+        self.many = set()  # the places after calls that gave more than one value
 
     # --- names ---
 
@@ -383,34 +124,65 @@ class _Script:
             if name in scope:
                 value = scope[name]
                 if value is None:
-                    raise _Stop
-                return _Name(value.path, True, value.result) if isinstance(value, _Name) else value
-        return _Name("" if name in _ALL else name)
+                    raise Stop
+                self.did += name in self.made
+                return Name(value.path, True, value.result) if isinstance(value, Name) else value
+        return Name("" if name in _ALL else name)
 
     def store(self, name, value, local):
-        for scope in self.scopes[-1:] if local else reversed(self.scopes):
-            if name in scope or local:
-                scope[name] = value
-                return
-        self.scopes[0][name] = value
+        scope = self.scopes[-1] if local else next((scope for scope in reversed(self.scopes) if name in scope), self.scopes[0])
+        self.change(scope, name, value)
+
+    def change(self, scope, name, value):
+        for body in self.bodies:
+            body.changes(scope, name)
+        scope[name] = value
+
+    def from_outside(self, name):
+        """Whether the name belongs to something outside of the function that is being read."""
+        return bool(self.bodies) and not any(
+            name in scope for scope in self.scopes if id(scope) not in self.bodies[-1].outer)
+
+    def outside(self):
+        """How a function finds and changes the names that stand around it."""
+        scopes = self.scopes[:]
+
+        def read(name):
+            for scope in reversed(scopes):
+                if name in scope:
+                    if scope[name] is None:
+                        raise Stop
+                    return scope[name]
+            return Name("" if name in _ALL else name)
+
+        def write(name, value):
+            scope = next((scope for scope in reversed(scopes) if name in scope), scopes[0])
+            self.budget.names.append((scope, name))
+            self.made.add(name)
+            self.change(scope, name, value)
+        return read, write
+
+    def own(self, i):
+        """The function of the script whose brackets with names are at ``i``."""
+        return calc.Function((self.kinds, self.values, self.ends), i, self.outside(), self.budget)
 
     def index(self, value, key, written=False):
-        if isinstance(value, _Name):
+        if isinstance(value, Name):
             if value.result:
                 return value
             if not isinstance(key, bytes) or not re.fullmatch(rb"[A-Za-z_]\w{0,80}", key):
-                raise _Stop
+                raise Stop
             name = key.decode()
             if not value.path:
-                return _Name("" if name in _ALL else name, value.odd or not written)
-            return _Name(f"{value.path}.{name}", value.odd or not written)
-        if isinstance(value, bytes) and key in (b"char", *(m.encode() for m in _METHODS)):
-            return _Name("string." + key.decode(), True)
-        if isinstance(key, float) and key == int(key):
+                return Name("" if name in _ALL else name, value.odd or not written)
+            return Name(f"{value.path}.{name}", value.odd or not written)
+        if isinstance(value, bytes) and key in (b"char", *(m.encode() for m in METHODS)):
+            return Name("string." + key.decode(), True)
+        if isinstance(key, float) and key.is_integer():
             key = int(key)
         found = value.get(key) if isinstance(value, dict) and isinstance(key, (bytes, int)) else None
         if found is None:
-            raise _Stop
+            raise Stop
         return found
 
     # --- values ---
@@ -419,14 +191,14 @@ class _Script:
         """(value, place after it). Ends before the first part that cannot be worked out."""
         self.steps += 1
         if depth > MAX_DEPTH or self.steps > MAX_STEPS:
-            raise _Stop
+            raise Stop
         sign = self.values[i] if self.kinds[i] == "o" else ""
         if sign and sign in "-#~":
             value, i = self.expression(i + 1, 8, depth + 1)
-            value = _length(value) if sign == "#" else _calculate("-", 0, value) if sign == "-" else ~_whole(value)
+            value = length(value) if sign == "#" else calculate("-", 0, value) if sign == "-" else ~whole(value)
         else:
             value, i = self.simple(i, depth)
-        while self.kinds[i] == "o" and _SIGNS.get(self.values[i], -1) >= least:
+        while self.kinds[i] == "o" and SIGNS.get(self.values[i], -1) >= least:
             sign = self.values[i]
             if sign == "..":
                 joined, after = self.join(value, i, depth)
@@ -434,20 +206,20 @@ class _Script:
                     break
                 value, i = joined, after
             else:
-                right, i = self.expression(i + 1, _SIGNS[sign] + (sign != "^"), depth + 1)
-                value = _calculate(sign, value, right)
+                right, i = self.expression(i + 1, SIGNS[sign] + (sign != "^"), depth + 1)
+                value = calculate(sign, value, right)
                 self.did += 1
         return value, i
 
     def join(self, value, i, depth):
-        if isinstance(value, _Name):
-            raise _Stop
-        parts = [_as_text(value)]
+        if isinstance(value, Name):
+            raise Stop
+        parts = [as_text(value)]
         while self.values[i] == ".." and self.kinds[i] == "o":
             try:
-                part, after = self.expression(i + 1, _SIGNS[".."] + 1, depth + 1)
-                parts.append(_as_text(part))
-            except _Stop:
+                part, after = self.expression(i + 1, SIGNS[".."] + 1, depth + 1)
+                parts.append(as_text(part))
+            except Stop:
                 break
             i = after
             self.did += 1
@@ -458,28 +230,30 @@ class _Script:
         if isinstance(value, bytes):
             self.work += len(value)
             if len(value) > MAX_TEXT or self.work > MAX_WORK:
-                raise _Stop
+                raise Stop
         return value
 
     def simple(self, i, depth):
         kind, value = self.kinds[i], self.values[i]
         if kind == "s":
-            return _text(value), i + 1
+            return text_of(value), i + 1
         if kind == "n":
             try:
-                return _number(value), i + 1
+                return number_of(value), i + 1
             except (ValueError, OverflowError):
-                raise _Stop from None
+                raise Stop from None
         if kind == "w":
             return self.after(self.lookup(value), i + 1, depth)
         if value == "{" and kind == "o":
             return self.table(i, depth)
+        if value == "function" and kind == "k" and i in self.ends and self.values[i + 1] == "(":
+            return self.own(i + 1), self.ends[i] + 1
         if value == "(" and kind == "o":
             value, i = self.expression(i + 1, 0, depth + 1)
             if self.values[i] != ")":
-                raise _Stop
+                raise Stop
             return self.after(value, i + 1, depth)
-        raise _Stop
+        raise Stop
 
     def after(self, value, i, depth):
         """Whatever follows a value: ``.name``, ``[key]``, ``:name(...)`` and calls."""
@@ -494,7 +268,7 @@ class _Script:
             elif sign == "[":
                 key, end = self.expression(i + 1, 0, depth + 1)
                 if self.values[end] != "]":
-                    raise _Stop
+                    raise Stop
                 value, i = self.index(value, key), end + 1
                 self.did += 1
             elif sign == ":" and self.kinds[i + 1] == "w" and (self.kinds[i + 2] == "s" or self.values[i + 2] in ("(", "{")):
@@ -503,59 +277,132 @@ class _Script:
                 return value, i
 
     def call(self, value, method, i, depth):
+        """(what a call gives, the place after it); ``i`` is the place of what the function is given."""
+        found = self.called.get(i)
+        if not found:
+            before = self.budget.all
+            try:
+                found = self.call_once(value, method, i, depth)
+            except Stop:
+                if self.budget.all != before:
+                    self.called[i] = Stop
+                raise
+            if self.budget.all != before:
+                self.called[i] = found
+        if found is Stop:
+            raise Stop
+        self.did += 1
+        return found
+
+    def call_once(self, value, method, i, depth):
         end = i + 1 if self.kinds[i] == "s" else self.ends.get(i, -2) + 1
         if end < 0:
-            raise _Stop
-        if isinstance(value, bytes) and method in _METHODS:
-            return self.use(_METHODS[method], [value, *self.arguments(i, end, depth)]), end
-        if not isinstance(value, _Name):
-            raise _Stop
+            raise Stop
+        if isinstance(value, bytes) and method in METHODS:
+            return self.use(METHODS[method], [value, *self.arguments(i, end, depth)]), end
+        if isinstance(value, dict) and method:
+            own = value.get(method.encode())
+            if not isinstance(own, calc.Function):
+                raise Stop
+            return self.give(own, [value, *self.arguments(i, end, depth)], end), end
+        if isinstance(value, calc.Function) and not method:
+            return self.give(value, self.arguments(i, end, depth), end), end
+        if not isinstance(value, Name):
+            raise Stop
         path = value.path
         if value.result:
             return value, end  # still something that came from the first call
         if method:
             if method == "GetService" and path == "game":
                 name = self.arguments(i, end, depth)
-                return self.index(_Name("", True), name[0] if name else None), end
+                return self.index(Name("", True), name[0] if name else None), end
             path = f"{path}:{method}" if path else method
         elif not path:
             return value, end  # getfenv()
-        if path in _FUNCTIONS:
-            return self.use(_FUNCTIONS[path], self.arguments(i, end, depth)), end
+        if path in FUNCTIONS:
+            values = self.arguments(i, end, depth)
+            try:
+                return self.use(FUNCTIONS[path], values), end
+            except Stop:
+                if path == "table.concat" and values and isinstance(values[0], Table):
+                    self.start_of(*values[:2])
+                raise
+        if path in ("table.insert", "table.remove"):
+            return self.change_list(path, i, end, depth), end
         if path in ("unpack", "table.unpack"):
             table = self.arguments(i, end, depth)
             if not table or not isinstance(table[0], dict):
-                raise _Stop
-            return [table[0][n] for n in range(1, _length(table[0]) + 1)], end
+                raise Stop
+            return [table[0][n] for n in range(1, length(table[0]) + 1)], end
         if path == "rawget":
             table = self.arguments(i, end, depth)
             if len(table) != 2:
-                raise _Stop
+                raise Stop
             self.did += 1
             return self.index(*table), end
         if path == "require":
             name = self.arguments(i, end, depth)
             if name and isinstance(name[0], bytes) and re.fullmatch(rb"[\w./-]{1,80}", name[0]):
-                return _Name(re.split(r"[/.]", name[0].decode())[-1], True), end
-            raise _Stop
+                return Name(re.split(r"[/.]", name[0].decode())[-1], True), end
+            raise Stop
         if value.odd:
             self.tell(path + "(")
         if path.split(".")[-1] in _LOADERS:
             try:
                 given, _ = self.expression(i if self.kinds[i] == "s" else i + 1, 0, depth + 1)
-            except _Stop:
+            except Stop:
                 given = None
-            if isinstance(given, _Name) and given.result:
+            if isinstance(given, Name) and given.result:
                 self.tell(f"{path}({given.path}(")
-        return _Name(path, value.odd, True), end
+        return Name(path, value.odd, True), end
+
+    def change_list(self, path, i, end, depth):
+        self.called[i] = Stop  # only once
+        if self.values[i] != "(" or self.kinds[i + 1] == "w" and self.from_outside(self.values[i + 1]):
+            raise Stop
+        table, _ = self.expression(i + 1, 0, depth + 1)
+        if not isinstance(table, Table):
+            raise Stop
+        try:
+            values = self.arguments(i, end, depth)
+            if len(table) > MAX_ITEMS or any(isinstance(v, list) for v in values):
+                raise Stop
+            found = calc._LIBRARY[path](*values)
+        except (Stop, TypeError):
+            table.forget()
+            raise Stop from None
+        if not found or found[0] is None:
+            raise Stop
+        self.called[i] = found[0], end
+        return found[0]
+
+    def give(self, function, values, end):
+        """What a function of the script makes of fixed values."""
+        if any(isinstance(v, (Name, list)) for v in values):
+            raise Stop
+        found = function(*values)
+        if not found or not isinstance(found[0], (bytes, int, float, dict, calc.Function)) or isinstance(found[0], bool):
+            raise Stop
+        self.did += 1
+        if len(found) > 1:
+            self.many.add(end)
+        return found[0]
+
+    def start_of(self, table, between=b""):
+        """Write down how a joined list begins when not all of it is known."""
+        parts = []
+        while isinstance(table.get(len(parts) + 1), (bytes, int, float)) and len(parts) < 1000:
+            parts.append(as_text(table[len(parts) + 1]))
+        if len(parts) > 1 and isinstance(between, bytes):
+            self.tell(self.paid(between.join(parts)))
 
     def use(self, function, values):
-        if any(isinstance(v, (_Name, list)) for v in values):
-            raise _Stop
+        if any(isinstance(v, (Name, list)) for v in values):
+            raise Stop
         try:
             value = function(*values)
         except (TypeError, ValueError, OverflowError, KeyError, IndexError):
-            raise _Stop from None
+            raise Stop from None
         self.did += 1
         return self.paid(value)
 
@@ -564,24 +411,14 @@ class _Script:
             return [self.simple(i, depth + 1)[0]]
         values, i = [], i + 1
         while i < end - 1:
-            if self.values[i] == "function" and self.kinds[i] == "k":
-                value, i = self.letters(i, end)
-            else:
-                value, i = self.expression(i, 0, depth + 1)
+            value, i = self.expression(i, 0, depth + 1)
             if i != end - 1 and self.values[i] != ",":
-                raise _Stop
+                raise Stop
+            if i == end - 1 and i in self.many:
+                raise Stop
             values += value if isinstance(value, list) else [value]
             i += 1
         return values
-
-    def letters(self, i, end):
-        """A function like ``function(x) return string.char(tonumber(x, 16)) end``."""
-        after = self.skip(i, end - 1)
-        inside = self.values[i:after]
-        if "char" not in inside or any(v in ("+", "-", "*", "/", "%", "^", "~", "#", "bxor", "if") for v in inside if isinstance(v, str)) \
-                or len(inside) > 40:
-            raise _Stop
-        return _Hidden(16 if b"16" in inside or b"0x10" in inside else 10), after
 
     def skip(self, i, end):
         """The place of the next comma that does not lie inside something."""
@@ -603,8 +440,8 @@ class _Script:
     def table(self, i, depth):
         end = self.ends.get(i)
         if end is None:
-            raise _Stop
-        table, place, i = {}, 1, i + 1
+            raise Stop
+        table, place, i, sure = Table(), 1, i + 1, True
         while i < end and len(table) < MAX_ITEMS:
             key = None
             if self.kinds[i] == "w" and self.values[i + 1] == "=":
@@ -612,10 +449,10 @@ class _Script:
             elif self.values[i] == "[" and self.values[self.ends.get(i, i) + 1] == "=":
                 try:
                     key, _ = self.expression(i + 1, 0, depth + 1)
-                except _Stop:
+                except Stop:
                     pass
                 i = self.ends[i] + 2
-                if isinstance(key, float) and key == int(key):
+                if isinstance(key, float) and key.is_integer():
                     key = int(key)
                 if not isinstance(key, (bytes, int)):
                     key = b""
@@ -625,14 +462,24 @@ class _Script:
             try:
                 value, after = self.expression(i, 0, depth + 1)
                 if after != end and self.values[after] not in (",", ";"):
-                    raise _Stop
-            except _Stop:
+                    raise Stop
+            except Stop:
                 value, after = None, self.skip(i, end)
+            if after == end and place > 1 and key == place - 1:  # the last one can be more than one, or none
+                if isinstance(value, list):
+                    table.update(enumerate(value[1:], place))
+                    value = value[0] if value else None
+                    sure = sure and value is not None
+                elif after in self.many or isinstance(value, Name) and value.result:
+                    sure = False
             if isinstance(value, list):
                 value = None
-            if value is not None:
+            if value is None or key == b"":
+                sure = False
+            else:
                 table[key] = value
             i = after + 1
+        table.sure = sure and i >= end
         return table, end + 1
 
     # --- the script as a whole ---
@@ -650,39 +497,66 @@ class _Script:
             if self.did > before:
                 self.tell(value)
             return True
-        if isinstance(value, _Name):
+        if isinstance(value, Name):
             if value.odd and not value.result:
                 self.tell(value.path)
             return not value.result
         return isinstance(value, (int, float))
 
+    def run_loop(self, i):
+        """The place after a loop that only does sums on known values, or None."""
+        if i not in self.ends and self.values[i] == "repeat":
+            return None
+        try:
+            after = calc.loop((self.kinds, self.values, self.ends), i, self.outside(), self.budget)
+        except Stop:
+            return None
+        for scope, name in dict.fromkeys((id(scope), name) for scope, name in self.budget.names):
+            value = next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
+            if isinstance(value, bytes):
+                self.tell(value)
+        return after
+
     def assign(self, names, i, local):
-        """``names`` are plain names or (table, key). Returns where to go on reading."""
+        """``names`` are plain names or (table, key, whether it is from outside). Returns where to go on reading."""
         start, place = i, i
-        done = True
+        done = known = True  # done: nothing in the values needs another look
         for number, name in enumerate(names):
             value = None
-            if done:
+            if known:
                 before = self.did
                 try:
                     value, place = self.expression(place)
-                    if isinstance(value, list) or self.kinds[place] == "o" and self.values[place] not in (";", ",", "(", ")", "}", "::") \
-                            or self.values[place] == "and":
-                        raise _Stop
-                    done = self.result(value, before)
-                except _Stop:
-                    value, done = None, False
+                    if isinstance(value, list) or self.values[place] == "and" or self.kinds[place] == "o" \
+                            and self.values[place] not in (";", ",", "(", ")", "}", "::"):
+                        raise Stop
+                    done = self.result(value, before) and done
+                except Stop:
+                    value, known = None, False
             if isinstance(name, tuple):
                 if value is None:
-                    name[0].pop(name[1], None)
+                    if not name[2]:
+                        name[0].pop(name[1], None)
                 elif len(name[0]) < MAX_ITEMS:
                     name[0][name[1]] = value
             else:
                 self.store(name, value, local)
-            if done and number + 1 < len(names):
-                done = self.values[place] == ","
-                place += done
-        return place if done and place > start else start
+            if known and number + 1 < len(names):
+                known = self.values[place] == ","
+                place += known
+        return place if done and known and place > start else start
+
+    def writes(self, i):
+        """Whether ``=`` follows on the brackets after ``i`` or on the ones after those."""
+        for _ in range(8):
+            if self.values[i] == "=" and self.kinds[i] == "o":
+                return True
+            if self.values[i] in ("[", "(", "{") and self.kinds[i] == "o":
+                i = self.ends.get(i, i)
+            elif self.kinds[i] == "" or self.kinds[i] == "k":
+                return False
+            i += 1
+        return False
 
     def target(self, i):
         """The names before ``=``, and the place after it, or None."""
@@ -692,20 +566,23 @@ class _Script:
                 names.append(self.values[i])
                 i += 1
             elif self.values[i + 1] in (".", "["):
+                table, outside = None, self.from_outside(self.values[i])
                 try:
                     table = self.lookup(self.values[i])
-                    if not isinstance(table, dict):
+                    if not isinstance(table, Table):
                         return None
                     if self.values[i + 1] == ".":
                         key, i = self.values[i + 2].encode() if self.kinds[i + 2] == "w" else None, i + 3
                     else:
                         key, i = self.expression(i + 2)
                         i += 1
-                except _Stop:
+                    if not isinstance(key, (bytes, int)):
+                        raise Stop
+                except Stop:
+                    if table is not None and not outside and self.writes(i):
+                        table.forget()
                     return None
-                if not isinstance(key, (bytes, int)):
-                    return None
-                names.append((table, key))
+                names.append((table, key, outside))
             else:
                 return None
             if self.values[i] == "=" and self.kinds[i] == "o":
@@ -717,15 +594,23 @@ class _Script:
 
     def keyword(self, i):
         word = self.values[i]
+        while self.bodies and i >= self.bodies[-1].end:
+            self.bodies.pop().leave()
         if word == "function":
-            i += 1
+            start, i = i, i + 1
             if self.kinds[i] == "w":
                 if self.values[i + 1] == "(":
-                    self.store(self.values[i], None, False)
+                    self.store(self.values[i], self.own(i + 1), False)
+                elif self.values[i + 1] in (".", ":") and self.kinds[i + 2] == "w" and self.values[i + 3] == "(":
+                    table = self.scopes and next((s[self.values[i]] for s in reversed(self.scopes) if self.values[i] in s), None)
+                    if isinstance(table, dict) and self.values[i + 1] == ".":
+                        table[self.values[i + 2].encode()] = self.own(i + 3)
                 while self.kinds[i] == "w" or self.values[i] in (".", ":"):
                     i += 1
             end = self.ends.get(i, i)
             self.around.append("function")
+            if end > i:
+                self.bodies.append(_Body(self.ends.get(start, 0), self.scopes))
             self.scopes.append({self.values[j]: None for j in range(i + 1, end) if self.kinds[j] == "w"})
             return end + 1 if end > i else i
         if word == "local":
@@ -744,6 +629,10 @@ class _Script:
             for name in names:
                 self.store(name, None, True)
             return i
+        if word in ("for", "while", "repeat"):
+            after = self.run_loop(i)
+            if after:
+                return after
         if word == "for":
             names, i = {}, i + 1
             while self.kinds[i] == "w" or self.values[i] == ",":
@@ -767,6 +656,8 @@ class _Script:
     def read(self):
         i = 0
         while i < self.size and self.steps <= MAX_STEPS:
+            if len(self.scopes) > MAX_SCOPES:  # not Lua, such as JavaScript, which has no "end"
+                self.scopes, self.around, self.bodies = [{}], [], []
             kind, value = self.kinds[i], self.values[i]
             if kind == "k":
                 i = self.keyword(i)
@@ -790,7 +681,7 @@ class _Script:
                     if self.result(known, did):
                         i = max(end, i + 1)
                         continue
-                except _Stop:
+                except Stop:
                     pass
             if kind == "o":
                 if value in self.OPEN:
@@ -807,6 +698,11 @@ def fold(code):
     ``whole`` is False when the script was too long to work out all of it.
     """
     script = _Script(code)
-    found = script.read()
-    whole = script.steps <= MAX_STEPS and script.work <= MAX_WORK and len(found) <= MAX_FOUND
+    try:
+        found = script.read()
+    except (ArithmeticError, AttributeError, LookupError, RecursionError, Stop, TypeError, ValueError):
+        # code that nobody thought of; what was found up to there still counts
+        found, script.budget.too_long = list(script.found), True
+    whole = (not script.budget.too_long and script.steps <= MAX_STEPS and script.work <= MAX_WORK
+             and len(found) <= MAX_FOUND)
     return [text for text in found[:MAX_FOUND] if text.encode("utf-8", "replace") not in code], whole

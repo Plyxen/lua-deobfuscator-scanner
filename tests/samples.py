@@ -52,8 +52,11 @@ def _second(text, seed, a=69, c=19, mixed=7):
     return bytes(out)
 
 
-def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8):
-    """The protector's own functions, then the script's, whose texts have a second key."""
+def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8, listed=0):
+    """The protector's own functions, then the script's, whose texts have a second key.
+
+    ``listed``: the size of each list stands in front of it, with this number added.
+    """
     noise = random.Random(5)
     state = 91
     data = bytearray([state])
@@ -62,7 +65,9 @@ def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8):
     for number, text in enumerate(texts):
         if number in starts:
             mul = noise.randrange(1, 256, 4)
-            data += bytes(noise.randrange(128, 256) for _ in range(90)) + bytes([mul, 9])
+            here = range(number, min([n for n in starts if n > number], default=len(texts)))
+            size = struct.pack("<I", listed + len(here) + sum(n % 5 == 2 for n in here)) if listed else b""
+            data += bytes(noise.randrange(128, 256) for _ in range(90)) + size + bytes([mul, 9])
         body = bytes(noise.randrange(256) for _ in range(junk)) + text
         data += b"\x07" + struct.pack("<I", len(body))
         for v in body:
@@ -71,7 +76,8 @@ def luraph13(own=OWN, script=SCRIPT, add=19, junk=4, per_function=8):
         if number % 5 == 2:
             data += b"\x21" + struct.pack("<d", number)
     data += bytes(range(200, 256))
-    return f"local d,k=\"LPH]{hex_rle(bytes(data), 'H')}\",0;while true do k=(a*k+0x13)%256;end".encode()
+    size = f"local s=M()-({listed});" if listed else ""
+    return f"{size}local d,k=\"LPH]{hex_rle(bytes(data), 'H')}\",0;while true do k=(a*k+0x13)%256;end".encode()
 
 
 def luraph14(texts=None, listed=None, data_items=()):
